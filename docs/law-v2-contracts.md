@@ -18,6 +18,7 @@
 | Fake or vacuous checks | Every `measure` and `ratchet` requires a `reject` mutation proved statically in Z3 and live on real receipts/probes |
 | Single-family or failed blind reviews | `oracle` verifies distinct `ok` model families (`min_families`), freshness, and optional `max_spotted` |
 | Comment-only specs, umbrella dumps, or missing formal coverage | `universe` extracts closed-world entities in pure Rust; `complete` proves `U = M ⊔ W ⊔ G` with comment-stripped executable token & variant coverage, `max_fan_in`, solver receipts, per-entity no-downgrade, and automatic static + live anti-vacuity falsifications |
+| Async race conditions, short JS fallback timers, unfenced callbacks, and broken JS ↔ Native bridges | `extract async_races` and `extract bridge_pairs` discover timers, unfenced async writers, uncancelled React effects, and cross-boundary bridges; `race` blocks enforce timing bounds, teardown hooks, monotonic fences, exact-rational SMT `--against` monotonicity, and automatic synthetic-violation `race_self_test` |
 
 ## Grammar
 
@@ -39,7 +40,7 @@ reject  <name>: <field_or_probe> = <literal> [, <field2> = <literal2> ...]
 
 oracle  <name> = "<path>" [fresh_after <dep>[, ...]] [min_families <N>] [max_spotted <M>]
 
-universe <name> = extract (files|rust_state_machines|ts_state_machines|swift_state_machines|sql_status_machines) from <sources> [| <sources2> ...]
+universe <name> = extract (files|rust_state_machines|ts_state_machines|swift_state_machines|sql_status_machines|async_races|bridge_pairs) from <sources> [| <sources2> ...]
 
 complete <name> on <universe>
     using <registry_json>
@@ -53,9 +54,23 @@ complete <name> on <universe>
     [max_gaps <N>]
     [min_trace_rows <N>]
 
+race <rule_id> on <universe> {
+    [min_fallback_ms >= <N>]
+    [js_fallback_ms > <N_or_json.field>]
+    [require_cancel_on ["pagehide", "beforeunload"]]
+    [require_monotonic_fence]
+    [max_unfenced <= <K>]
+    [max_unpaired <= <K>]
+    [allow "<rel_path_glob_or_entity>" [reason "<why>"]]
+}
+
 # Completeness numeric probes usable in measure/ratchet/reject:
 #   universe_size(u), covered_count(u), gap_count(u), waived_count(u),
 #   covered_ratio(u), tier_count(u, "<tier>"), tier_ratio(u, "<tier>")
+#
+# Race & bridge numeric probes usable in measure/ratchet/reject:
+#   race_count(u), unfenced_race_count(u), min_fallback_ms(u),
+#   bridge_pair_count(u), unpaired_bridge_count(u)
 ```
 
 ## Build & Run
