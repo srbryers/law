@@ -1,0 +1,18 @@
+law PipelineV1
+abi contract
+
+sources app_src = "src/**/*.rs"
+json metrics    = "@artifacts/metrics.json" fresh_after app_src
+
+# Comment- and string-safe AST bans
+forbid code_symbol no_unsafe_code = "unsafe" in app_src
+forbid call        no_stub_calls  = "todo!" | "unimplemented!" in app_src
+
+# Numeric ratchets + mandatory anti-vacuity mutation controls
+ratchet tests_passed = metrics.tests_passed >= 10
+ratchet median_ms    = metrics.median_ms <= 25.0
+measure zero_errors  = metrics.errors == 0
+
+reject tests_passed: metrics.tests_passed = 0
+reject median_ms:    metrics.median_ms = 500.0
+reject zero_errors:  metrics.errors = 1

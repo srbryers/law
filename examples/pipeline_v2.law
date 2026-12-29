@@ -1,0 +1,10 @@
+law PipelineV2
+abi contract
+extends "pipeline_v1.law"
+
+# Monotonically tightened thresholds (verified via --against pipeline_v1.law)
+ratchet tests_passed = metrics.tests_passed >= 20
+ratchet median_ms    = metrics.median_ms <= 10.0
+
+reject tests_passed: metrics.tests_passed = 5
+reject median_ms:    metrics.median_ms = 50.0

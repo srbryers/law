@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Z3
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            brew install z3
+          else
+            sudo apt-get update && sudo apt-get install -y z3
+          fi
+      - name: Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml
+      - name: Build release binary
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Self-verify LawSelf contract
+        run: ./rust/target/release/law specs/law_self.law --root .
+      - name: Smoke test init, brief & ratchet
+        run: |
+          TMPDIR_TEST=$(mktemp -d)
+          mkdir -p "$TMPDIR_TEST/src"
+          printf 'fn main() {}\n' > "$TMPDIR_TEST/src/main.rs"
+          printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$TMPDIR_TEST/Cargo.toml"
+          ./rust/target/release/law init "$TMPDIR_TEST" --hooks
+          ./rust/target/release/law brief "$TMPDIR_TEST/contract.law" --root "$TMPDIR_TEST"
+          ./rust/target/release/law "$TMPDIR_TEST/contract.law" --root "$TMPDIR_TEST"

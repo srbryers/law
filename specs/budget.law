@@ -1,0 +1,15 @@
+law Budget
+state remaining: int = 100
+input approved: bool
+input amount: int
+assume amount >= 0
+output spent: int = amount if approved and amount <= remaining else 0
+update remaining = remaining - spent
+invariant nonnegative = remaining >= 0
+check authority = approved or spent == 0
+check exact = spent == (amount if amount <= remaining and approved else 0)
+reject nonnegative: spent = amount
+reject authority: spent = amount
+reject exact: spent = 0
+cover denied = not approved
+cover exhausted = remaining == 0 and amount > 0

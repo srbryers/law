@@ -1,0 +1,15 @@
+law Quote
+input seen: int
+input due: int
+input size: int
+input ask: int
+assume seen >= 0 and due >= 0 and size >= 0 and ask >= 0
+output result: int = 1 if seen <= due and due - seen <= 60000 and size >= 5 and ask > 0 and ask < 100 else 0
+check sound = result == 0 or (result == 1 and due >= seen and due <= seen + 60000 and size > 4 and ask >= 1 and ask <= 99)
+check complete = result == 1 or due < seen or due > seen + 60000 or size < 5 or ask <= 0 or ask >= 100
+reject sound: result = 1
+reject complete: result = 0
+cover future = seen > due
+cover exact = due == seen + 60000 and size == 5 and ask == 1
+cover stale = due == seen + 60001
+cover thin = size == 4

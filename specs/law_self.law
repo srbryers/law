@@ -1,0 +1,16 @@
+law LawSelf
+abi contract
+
+sources rust_src   = "rust/src/**/*.rs"
+sources cargo_toml = "rust/Cargo.toml"
+
+forbid text        no_unsafe_rust  = "unsafe {" | "unsafe fn" | "unsafe impl" in rust_src
+forbid text        no_shell_spawn  = "\"sh\"" | "\"bash\"" | "\"zsh\"" | "\"/bin/sh\"" in rust_src
+forbid text        no_stubs        = "todo!(" | "unimplemented!(" in rust_src
+forbid text        zero_ext_crates = "[dependencies]" in cargo_toml
+forbid code_symbol no_unsafe_code  = "unsafe" in rust_src
+forbid call        no_stub_calls   = "todo!" | "unimplemented!" in rust_src
+forbid string_lit  no_shell_lit    = "sh" | "bash" | "zsh" | "/bin/sh" in rust_src
+
+measure has_rust_sources = count(rust_src) >= 15
+reject has_rust_sources: count(rust_src) = 0

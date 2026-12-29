@@ -1,0 +1,11 @@
+law Fee
+# Hundredths of a cent. 7% times five contracts.
+input p: int
+assume p >= 0 and p <= 100
+output result: int = (35 * p * (100 - p) + 99) // 100
+check ceiling = result * 100 >= 35 * p * (100 - p) and result * 100 < 35 * p * (100 - p) + 100
+reject ceiling: result = 35 * p * (100 - p) // 100
+cover zero = p == 0
+cover maximum = p == 50
+cover full = p == 100
+cover fractional = p == 1

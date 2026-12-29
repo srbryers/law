@@ -1,0 +1,15 @@
+law Net
+input entry: int
+input exit: int
+input fees: int
+input slip: int
+assume entry >= 0 and exit >= 0 and fees >= 0 and slip >= 0
+assume entry <= 1000000 and exit <= 1000000 and fees <= 1000000 and slip <= 1000000
+output result: int = exit - entry - fees - slip
+check conservation = result + entry + fees + slip == exit
+reject conservation: result = exit - entry
+check range = result >= -3000000 and result <= 1000000
+reject range: result = 1000001
+cover loss = entry > exit
+cover gain = exit > entry + fees + slip
+cover even = exit == entry + fees + slip

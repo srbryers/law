@@ -1,0 +1,2187 @@
+//! Native Law v2 (`abi contract`) verifier.
+//! Enforces Z3-proved monotonic ratchets (`extends` & `--against`),
+//! linear-time anti-cheat source bans (`forbid`), cryptographic freshness
+//! lineage (`fresh_after`), live `reject` anti-vacuity mutations, and
+//! cross-family blind `oracle` checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::expr::{self, Expr, Kind, Scalar, Val};
+use crate::fast_smt;
+use crate::json::{self, Json};
+use crate::lexer::{self, LangStyle, LexKind};
+use crate::png::RgbImage;
+use crate::sha256::sha256_hex;
+
+const MAX_CONTRACT_BYTES: usize = 65_536;
+const MAX_INHERITANCE_DEPTH: usize = 16;
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+// universal-law:stateless(static pattern matching mode selector)
+pub enum ForbidMode {
+    Text,
+    IText,
+    Symbol,
+    Quoted,
+    CodeSymbol,
+    Call,
+    StringLit,
+}
+
+impl ForbidMode {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "text" => Some(Self::Text),
+            "itext" => Some(Self::IText),
+            "symbol" => Some(Self::Symbol),
+            "quoted" => Some(Self::Quoted),
+            "code_symbol" => Some(Self::CodeSymbol),
+            "call" => Some(Self::Call),
+            "string_lit" => Some(Self::StringLit),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::IText => "itext",
+            Self::Symbol => "symbol",
+            Self::Quoted => "quoted",
+            Self::CodeSymbol => "code_symbol",
+            Self::Call => "call",
+            Self::StringLit => "string_lit",
+        }
+    }
+
+    fn is_lexed(self) -> bool {
+        matches!(self, Self::CodeSymbol | Self::Call | Self::StringLit)
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+pub struct ArtifactSpec {
+    pub path: String,
+    pub fresh_after: Vec<String>,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+pub struct OracleSpec {
+    pub path: String,
+    pub fresh_after: Vec<String>,
+    pub min_families: usize,
+    pub max_spotted: Option<i64>,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+pub struct ForbidSpec {
+    pub mode: ForbidMode,
+    pub patterns: Vec<String>,
+    pub target: String,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+pub struct CheckSpec {
+    pub kind: String, // "measure" | "ratchet"
+    pub expr_src: String,
+    pub expr: Expr,
+    pub vars: BTreeMap<String, Kind>,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+pub struct Contract {
+    pub name: String,
+    pub own_digest: String,
+    pub parent: Option<Box<Contract>>,
+    pub sources: BTreeMap<String, Vec<String>>,
+    pub jsons: crate::json::SmallMap<String, ArtifactSpec>,
+    pub files: crate::json::SmallMap<String, ArtifactSpec>,
+    pub images: crate::json::SmallMap<String, ArtifactSpec>,
+    pub oracles: crate::json::SmallMap<String, OracleSpec>,
+    pub forbids: crate::json::SmallMap<String, ForbidSpec>,
+    pub checks: crate::json::SmallMap<String, CheckSpec>,
+    pub rejects: BTreeMap<String, BTreeMap<String, Scalar>>,
+}
+
+fn is_valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(
+            s,
+            "and" | "or" | "not" | "if" | "else" | "True" | "False" | "true" | "false" | "in"
+        )
+}
+
+fn strip_comment(line: &str) -> String {
+    let mut in_quote = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quote {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = !in_quote;
+        } else if ch == '#' && !in_quote {
+            return line[..idx].trim().to_string();
+        }
+    }
+    line.trim().to_string()
+}
+
+fn parse_quoted_union(raw: &str) -> Result<Vec<String>, String> {
+    let b = raw.as_bytes();
+    let mut pos = 0;
+    let mut parts = Vec::new();
+    while pos < b.len() {
+        while pos < b.len() && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= b.len() || b[pos] != b'"' {
+            return Err(format!("expected quoted string in {raw:?}"));
+        }
+        pos += 1;
+        let mut s = String::new();
+        let mut closed = false;
+        while pos < b.len() {
+            if b[pos] == b'\\' {
+                pos += 1;
+                if pos >= b.len() {
+                    return Err("unterminated escape".into());
+                }
+                s.push(match b[pos] {
+                    b'n' => '\n',
+                    b't' => '\t',
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    other => other as char,
+                });
+                pos += 1;
+            } else if b[pos] == b'"' {
+                pos += 1;
+                closed = true;
+                break;
+            } else {
+                let rest = std::str::from_utf8(&b[pos..]).map_err(|_| "invalid UTF-8")?;
+                let ch = rest.chars().next().unwrap();
+                s.push(ch);
+                pos += ch.len_utf8();
+            }
+        }
+        if !closed {
+            return Err(format!("unterminated string in {raw:?}"));
+        }
+        if s.is_empty() {
+            return Err("empty pattern or path not allowed".into());
+        }
+        parts.push(s);
+        while pos < b.len() && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < b.len() {
+            if b[pos] != b'|' {
+                return Err(format!("expected '|' separator in {raw:?}"));
+            }
+            pos += 1;
+            if pos >= b.len() {
+                return Err("trailing '|'".into());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("expected at least one quoted string".into());
+    }
+    Ok(parts)
+}
+
+fn parse_single_quoted_prefix(raw: &str) -> Result<(String, &str), String> {
+    let trimmed = raw.trim_start();
+    let b = trimmed.as_bytes();
+    if b.first() != Some(&b'"') {
+        return Err(format!("expected quoted path in {raw:?}"));
+    }
+    let mut pos = 1;
+    let mut s = String::new();
+    while pos < b.len() {
+        if b[pos] == b'\\' && pos + 1 < b.len() {
+            pos += 1;
+            s.push(match b[pos] {
+                b'n' => '\n',
+                b't' => '\t',
+                b'"' => '"',
+                b'\\' => '\\',
+                other => other as char,
+            });
+            pos += 1;
+        } else if b[pos] == b'"' {
+            if s.is_empty() {
+                return Err("empty path not allowed".into());
+            }
+            return Ok((s, trimmed[pos + 1..].trim()));
+        } else {
+            let rest = std::str::from_utf8(&b[pos..]).map_err(|_| "invalid UTF-8")?;
+            let ch = rest.chars().next().unwrap();
+            s.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    Err(format!("unterminated quoted path in {raw:?}"))
+}
+
+fn is_subset(parent: &[String], child: &[String]) -> bool {
+    let cset = crate::json::bset(child.iter().map(String::as_str));
+    parent.iter().all(|p| cset.contains(p.as_str()))
+}
+
+fn missing_items(parent: &[String], child: &[String]) -> Vec<String> {
+    let cset = crate::json::bset(child.iter().map(String::as_str));
+    parent
+        .iter()
+        .filter(|p| !cset.contains(p.as_str()))
+        .cloned()
+        .collect()
+}
+
+impl Contract {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let canon = fs::canonicalize(path)
+            .map_err(|e| format!("cannot read contract {}: {e}", path.display()))?;
+        let raw = fs::read_to_string(&canon)
+            .map_err(|e| format!("cannot read contract {}: {e}", canon.display()))?;
+        let mut seen = BTreeSet::new();
+        seen.insert(canon.clone());
+        Self::parse(&raw, canon.parent().unwrap_or_else(|| Path::new(".")), &seen, 0)
+    }
+
+    fn parse(
+        source: &str,
+        base_dir: &Path,
+        seen: &BTreeSet<PathBuf>,
+        depth: usize,
+    ) -> Result<Self, String> {
+        if depth > MAX_INHERITANCE_DEPTH {
+            return Err("extends chain too deep".into());
+        }
+        if source.len() > MAX_CONTRACT_BYTES {
+            return Err("contract too large".into());
+        }
+        let own_digest = sha256_hex(source.as_bytes());
+
+        let mut name: Option<String> = None;
+        let mut saw_abi = false;
+        let mut parent: Option<Box<Contract>> = None;
+        let mut sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut jsons: crate::json::SmallMap<String, ArtifactSpec> = crate::json::SmallMap::new();
+        let mut files: crate::json::SmallMap<String, ArtifactSpec> = crate::json::SmallMap::new();
+        let mut images: crate::json::SmallMap<String, ArtifactSpec> = crate::json::SmallMap::new();
+        let mut oracles: crate::json::SmallMap<String, OracleSpec> = crate::json::SmallMap::new();
+        let mut forbids: crate::json::SmallMap<String, ForbidSpec> = crate::json::SmallMap::new();
+        let mut checks: crate::json::SmallMap<String, CheckSpec> = crate::json::SmallMap::new();
+        let mut rejects: BTreeMap<String, BTreeMap<String, Scalar>> = BTreeMap::new();
+
+        let mut raw_checks: Vec<(usize, String, String, String)> = Vec::new();
+        let mut raw_rejects: Vec<(usize, String, String)> = Vec::new();
+        let mut saw_decl = false;
+
+        for (idx, raw_line) in source.lines().enumerate() {
+            let lineno = idx + 1;
+            let s = strip_comment(raw_line);
+            if s.is_empty() {
+                continue;
+            }
+            let step = (|| -> Result<(), String> {
+                if name.is_none() {
+                    let rest = s
+                        .strip_prefix("law ")
+                        .map(str::trim)
+                        .ok_or_else(|| "expected `law <Name>` header".to_string())?;
+                    if !is_valid_name(rest) {
+                        return Err(format!("invalid law name {rest:?}"));
+                    }
+                    name = Some(rest.to_string());
+                    return Ok(());
+                }
+                if !saw_abi {
+                    if s != "abi contract" {
+                        return Err("expected `abi contract` after law header".into());
+                    }
+                    saw_abi = true;
+                    return Ok(());
+                }
+                if let Some(rest) = s.strip_prefix("extends ") {
+                    if parent.is_some() {
+                        return Err("duplicate extends".into());
+                    }
+                    if saw_decl {
+                        return Err("extends must precede declarations".into());
+                    }
+                    let rel = rest.trim();
+                    if rel.is_empty() || rel.contains(char::is_whitespace) {
+                        return Err("invalid extends path".into());
+                    }
+                    let pfile = fs::canonicalize(base_dir.join(rel))
+                        .map_err(|_| format!("parent contract not found: {}", base_dir.join(rel).display()))?;
+                    if seen.contains(&pfile) {
+                        return Err(format!("cyclic extends: {}", pfile.display()));
+                    }
+                    let psrc = fs::read_to_string(&pfile)
+                        .map_err(|e| format!("cannot read parent {}: {e}", pfile.display()))?;
+                    let mut next_seen = seen.clone();
+                    next_seen.insert(pfile.clone());
+                    let p = Contract::parse(
+                        &psrc,
+                        pfile.parent().unwrap_or_else(|| Path::new(".")),
+                        &next_seen,
+                        depth + 1,
+                    )?;
+                    sources = p.sources.clone();
+                    jsons = p.jsons.clone();
+                    files = p.files.clone();
+                    images = p.images.clone();
+                    oracles = p.oracles.clone();
+                    forbids = p.forbids.clone();
+                    checks = p.checks.clone();
+                    rejects = p.rejects.clone();
+                    parent = Some(Box::new(p));
+                    return Ok(());
+                }
+
+                saw_decl = true;
+
+                if let Some(rest) = s.strip_prefix("sources ") {
+                    let (lhs, rhs) = rest
+                        .split_once('=')
+                        .ok_or_else(|| "expected `sources <name> = \"...\"`".to_string())?;
+                    let key = lhs.trim();
+                    if !is_valid_name(key) {
+                        return Err(format!("invalid sources name {key:?}"));
+                    }
+                    let globs = parse_quoted_union(rhs.trim())?;
+                    if let Some(p) = &parent {
+                        if let Some(pglobs) = p.sources.get(key) {
+                            if !is_subset(pglobs, &globs) {
+                                return Err(format!(
+                                    "child cannot drop inherited source globs {:?} on {}",
+                                    missing_items(pglobs, &globs),
+                                    key
+                                ));
+                            }
+                        }
+                    }
+                    sources.insert(key.to_string(), globs);
+                    return Ok(());
+                }
+
+                if let Some((art_kind, rest)) = s
+                    .strip_prefix("json ")
+                    .map(|r| ("json", r))
+                    .or_else(|| s.strip_prefix("files ").map(|r| ("files", r)))
+                    .or_else(|| s.strip_prefix("image ").map(|r| ("image", r)))
+                {
+                    let (lhs, rhs) = rest
+                        .split_once('=')
+                        .ok_or_else(|| "expected `<kind> <name> = \"...\"`".to_string())?;
+                    let key = lhs.trim();
+                    if !is_valid_name(key) {
+                        return Err(format!("invalid artifact name {key:?}"));
+                    }
+                    let (path_str, tail) = parse_single_quoted_prefix(rhs)?;
+                    let deps = if tail.is_empty() {
+                        Vec::new()
+                    } else if let Some(d_raw) = tail.strip_prefix("fresh_after ") {
+                        let d: Vec<String> = d_raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .map(String::from)
+                            .collect();
+                        if d.is_empty() {
+                            return Err("empty fresh_after list".into());
+                        }
+                        d
+                    } else {
+                        return Err(format!("unexpected trailing clause {tail:?}"));
+                    };
+                    if let Some(p) = &parent {
+                        let ptable = match art_kind {
+                            "json" => &p.jsons,
+                            "files" => &p.files,
+                            "image" => &p.images,
+                            _ => unreachable!(),
+                        };
+                        if let Some(pspec) = ptable.get(key) {
+                            if !is_subset(&pspec.fresh_after, &deps) {
+                                return Err(format!(
+                                    "child cannot drop inherited fresh_after dependencies {:?} on {}",
+                                    missing_items(&pspec.fresh_after, &deps),
+                                    key
+                                ));
+                            }
+                        }
+                    }
+                    let spec = ArtifactSpec {
+                        path: path_str,
+                        fresh_after: deps,
+                    };
+                    match art_kind {
+                        "json" => {
+                            jsons.insert(key.to_string(), spec);
+                        }
+                        "files" => {
+                            files.insert(key.to_string(), spec);
+                        }
+                        "image" => {
+                            images.insert(key.to_string(), spec);
+                        }
+                        _ => unreachable!(),
+                    }
+                    return Ok(());
+                }
+
+                if let Some(rest) = s.strip_prefix("oracle ") {
+                    let (lhs, rhs) = rest
+                        .split_once('=')
+                        .ok_or_else(|| "expected `oracle <name> = \"...\"`".to_string())?;
+                    let key = lhs.trim();
+                    if !is_valid_name(key) {
+                        return Err(format!("invalid oracle name {key:?}"));
+                    }
+                    let (path_str, tail) = parse_single_quoted_prefix(rhs)?;
+                    let mut deps = Vec::new();
+                    let mut min_families: usize = 1;
+                    let mut max_spotted: Option<i64> = None;
+                    if !tail.is_empty() {
+                        let toks: Vec<&str> = tail.split_whitespace().collect();
+                        let mut i = 0;
+                        while i < toks.len() {
+                            match toks[i] {
+                                "fresh_after" => {
+                                    i += 1;
+                                    let mut parts = Vec::new();
+                                    while i < toks.len()
+                                        && toks[i] != "min_families"
+                                        && toks[i] != "max_spotted"
+                                    {
+                                        parts.push(toks[i]);
+                                        i += 1;
+                                    }
+                                    deps = parts
+                                        .join(" ")
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|x| !x.is_empty())
+                                        .map(String::from)
+                                        .collect();
+                                    if deps.is_empty() {
+                                        return Err("empty fresh_after list".into());
+                                    }
+                                }
+                                "min_families" => {
+                                    i += 1;
+                                    let v = toks
+                                        .get(i)
+                                        .ok_or_else(|| "expected integer after min_families".to_string())?;
+                                    min_families = v
+                                        .parse::<usize>()
+                                        .map_err(|_| "min_families expects integer".to_string())?;
+                                    if min_families < 1 {
+                                        return Err("min_families must be >= 1".into());
+                                    }
+                                    i += 1;
+                                }
+                                "max_spotted" => {
+                                    i += 1;
+                                    let v = toks
+                                        .get(i)
+                                        .ok_or_else(|| "expected integer after max_spotted".to_string())?;
+                                    let n = v
+                                        .parse::<i64>()
+                                        .map_err(|_| "max_spotted expects non-negative integer".to_string())?;
+                                    if n < 0 {
+                                        return Err("max_spotted must be >= 0".into());
+                                    }
+                                    max_spotted = Some(n);
+                                    i += 1;
+                                }
+                                other => return Err(format!("unexpected oracle option {other:?}")),
+                            }
+                        }
+                    }
+                    if let Some(p) = &parent {
+                        if let Some(po) = p.oracles.get(key) {
+                            if !is_subset(&po.fresh_after, &deps) {
+                                return Err(format!("child cannot drop fresh_after on oracle {key}"));
+                            }
+                            if min_families < po.min_families {
+                                return Err(format!(
+                                    "child cannot lower min_families on oracle {key} ({min_families} < {})",
+                                    po.min_families
+                                ));
+                            }
+                            if let Some(pmax) = po.max_spotted {
+                                match max_spotted {
+                                    Some(cmax) if cmax <= pmax => {}
+                                    _ => {
+                                        return Err(format!(
+                                            "child cannot weaken max_spotted on oracle {key}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    oracles.insert(
+                        key.to_string(),
+                        OracleSpec {
+                            path: path_str,
+                            fresh_after: deps,
+                            min_families,
+                            max_spotted,
+                        },
+                    );
+                    return Ok(());
+                }
+
+                if let Some(rest) = s.strip_prefix("forbid ") {
+                    let (mode_str, after_mode) = rest
+                        .split_once(char::is_whitespace)
+                        .ok_or_else(|| "invalid forbid declaration".to_string())?;
+                    let mode = ForbidMode::parse(mode_str.trim())
+                        .ok_or_else(|| format!("unknown forbid mode {mode_str:?}"))?;
+                    let (lhs, rhs) = after_mode
+                        .trim_start()
+                        .split_once('=')
+                        .ok_or_else(|| "expected `forbid <mode> <name> = \"...\" in <sources>`".to_string())?;
+                    let key = lhs.trim();
+                    if !is_valid_name(key) {
+                        return Err(format!("invalid forbid name {key:?}"));
+                    }
+                    let (pat_raw, target_raw) = rhs
+                        .rsplit_once(" in ")
+                        .ok_or_else(|| "forbid requires `in <source_set>`".to_string())?;
+                    let target = target_raw.trim();
+                    if !is_valid_name(target) {
+                        return Err(format!("invalid forbid target {target:?}"));
+                    }
+                    let patterns = parse_quoted_union(pat_raw.trim())?;
+                    if let Some(p) = &parent {
+                        if let Some(pf) = p.forbids.get(key) {
+                            if pf.mode != mode || pf.target != target {
+                                return Err(format!(
+                                    "cannot change mode/target of inherited forbid {key}"
+                                ));
+                            }
+                            if !is_subset(&pf.patterns, &patterns) {
+                                return Err(format!(
+                                    "child cannot drop forbidden patterns {:?} from {key}",
+                                    missing_items(&pf.patterns, &patterns)
+                                ));
+                            }
+                        }
+                    }
+                    forbids.insert(
+                        key.to_string(),
+                        ForbidSpec {
+                            mode,
+                            patterns,
+                            target: target.to_string(),
+                        },
+                    );
+                    return Ok(());
+                }
+
+                if let Some(rest) = s.strip_prefix("measure ").or_else(|| s.strip_prefix("ratchet ")) {
+                    let kind = if s.starts_with("measure ") { "measure" } else { "ratchet" };
+                    let (lhs, rhs) = rest
+                        .split_once('=')
+                        .ok_or_else(|| format!("expected `{kind} <name> = <expr>`"))?;
+                    let key = lhs.trim();
+                    if !is_valid_name(key) {
+                        return Err(format!("invalid check name {key:?}"));
+                    }
+                    raw_checks.push((lineno, kind.to_string(), key.to_string(), rhs.trim().to_string()));
+                    return Ok(());
+                }
+
+                if let Some(rest) = s.strip_prefix("reject ") {
+                    let (lhs, rhs) = rest
+                        .split_once(':')
+                        .ok_or_else(|| "expected `reject <name>: <field> = <literal>`".to_string())?;
+                    let key = lhs.trim();
+                    if !is_valid_name(key) {
+                        return Err(format!("invalid reject target {key:?}"));
+                    }
+                    raw_rejects.push((lineno, key.to_string(), rhs.trim().to_string()));
+                    return Ok(());
+                }
+
+                Err(format!("invalid statement: {s}"))
+            })();
+            if let Err(e) = step {
+                return Err(format!("line {lineno}: {e}"));
+            }
+        }
+
+        let name = name.ok_or_else(|| "missing `law <Name>` header".to_string())?;
+        if !saw_abi {
+            return Err("missing `abi contract` header".into());
+        }
+
+        let all_artifacts: BTreeSet<String> = sources
+            .keys()
+            .chain(jsons.keys())
+            .chain(files.keys())
+            .chain(images.keys())
+            .chain(oracles.keys())
+            .cloned()
+            .collect();
+
+        for (k, spec) in &jsons {
+            for dep in &spec.fresh_after {
+                if !all_artifacts.contains(dep) || dep == k {
+                    return Err(format!("json {k}: unknown fresh_after target {dep:?}"));
+                }
+            }
+        }
+        for (k, spec) in &files {
+            for dep in &spec.fresh_after {
+                if !all_artifacts.contains(dep) || dep == k {
+                    return Err(format!("files {k}: unknown fresh_after target {dep:?}"));
+                }
+            }
+        }
+        for (k, spec) in &images {
+            for dep in &spec.fresh_after {
+                if !all_artifacts.contains(dep) || dep == k {
+                    return Err(format!("image {k}: unknown fresh_after target {dep:?}"));
+                }
+            }
+        }
+        for (k, spec) in &oracles {
+            for dep in &spec.fresh_after {
+                if !all_artifacts.contains(dep) || dep == k {
+                    return Err(format!("oracle {k}: unknown fresh_after target {dep:?}"));
+                }
+            }
+        }
+        for (k, spec) in &forbids {
+            if !sources.contains_key(&spec.target) {
+                return Err(format!("forbid {k}: unknown source set {:?}", spec.target));
+            }
+        }
+
+        let json_names = crate::json::bset(jsons.keys().cloned());
+        let count_names = crate::json::bset(sources.keys().chain(files.keys()).cloned());
+        let image_names = crate::json::bset(images.keys().cloned());
+
+        for (lineno, kind, key, rhs) in raw_checks {
+            let (expr, vars) = expr::parse_and_typecheck(&rhs, &json_names, &count_names, &image_names)
+                .map_err(|e| format!("line {lineno}: {e}"))?;
+            checks.insert(
+                key,
+                CheckSpec {
+                    kind,
+                    expr_src: rhs,
+                    expr,
+                    vars,
+                },
+            );
+        }
+
+        for (lineno, key, rhs) in raw_rejects {
+            let chk = checks
+                .get(&key)
+                .ok_or_else(|| format!("line {lineno}: reject references unknown check {key:?}"))?;
+            let mut muts = BTreeMap::new();
+            for item in split_reject_items(&rhs)? {
+                let (field_raw, val_raw) = item
+                    .split_once('=')
+                    .ok_or_else(|| format!("line {lineno}: invalid reject mutation {item:?}"))?;
+                // Normalize spaces inside probe calls like `pixel_rmse(a, b)` -> `pixel_rmse(a,b)`
+                let field = normalize_reject_field(field_raw.trim());
+                let expected_kind = chk.vars.get(&field).ok_or_else(|| {
+                    format!("line {lineno}: reject field {field:?} is not referenced in check {key:?}")
+                })?;
+                let val = expr::parse_scalar_literal(val_raw.trim())
+                    .map_err(|e| format!("line {lineno}: {e}"))?;
+                if val.kind() != *expected_kind {
+                    return Err(format!(
+                        "line {lineno}: {field}: expected {}, got {}",
+                        expected_kind.name(),
+                        val.kind().name()
+                    ));
+                }
+                muts.insert(field, val);
+            }
+            if muts.is_empty() {
+                return Err(format!("line {lineno}: empty reject mutation"));
+            }
+            rejects.insert(key, muts);
+        }
+
+        if checks.is_empty() && forbids.is_empty() && oracles.is_empty() {
+            return Err("contract must declare at least one forbid, measure, ratchet, or oracle".into());
+        }
+
+        let missing_rejects: Vec<&String> = checks
+            .keys()
+            .filter(|k| !rejects.contains_key(*k))
+            .collect();
+        if !missing_rejects.is_empty() {
+            return Err(format!(
+                "one reject control per measure/ratchet required; missing: {:?}",
+                missing_rejects
+            ));
+        }
+
+        Ok(Contract {
+            name,
+            own_digest,
+            parent,
+            sources,
+            jsons,
+            files,
+            images,
+            oracles,
+            forbids,
+            checks,
+            rejects,
+        })
+    }
+
+    pub fn chain_digests(&self) -> Vec<(String, String)> {
+        let mut chain = match &self.parent {
+            Some(p) => p.chain_digests(),
+            None => Vec::new(),
+        };
+        chain.push((self.name.clone(), self.own_digest.clone()));
+        chain
+    }
+
+    pub fn prove_static(&self, baseline: Option<&Contract>) -> Result<(Vec<String>, String), String> {
+        let mut obligations = Vec::new();
+
+        // 1. Self-falsify every forbid matcher (and verify comment-safety on lexed modes)
+        for (key, spec) in &self.forbids {
+            for pat in &spec.patterns {
+                let sample = synthetic_violation(spec.mode, pat);
+                if spec.mode.is_lexed() {
+                    if forbid_matches_lexed(spec.mode, pat, &sample, LangStyle::RustSwift).is_none() {
+                        return Err(format!("forbid {key}: self-test failed for {pat:?}"));
+                    }
+                    let comment_only = format!("// {sample}\n");
+                    if forbid_matches_lexed(spec.mode, pat, &comment_only, LangStyle::RustSwift).is_some() {
+                        return Err(format!("forbid {key}: comment-isolation self-test failed for {pat:?}"));
+                    }
+                } else if !forbid_matches_line(spec.mode, pat, &sample) {
+                    return Err(format!("forbid {key}: self-test failed for {pat:?}"));
+                }
+            }
+            obligations.push(format!("forbid_self_test {key}"));
+        }
+
+        // 2. Collect Z3 jobs only when the exact-rational fast prover cannot certify them
+        let mut jobs: Vec<(String, BTreeMap<String, Kind>, Vec<String>, &'static str)> = Vec::new();
+        for (key, spec) in &self.checks {
+            if fast_smt::prove_satisfiable(&spec.expr, &spec.vars) == Some(true) {
+                obligations.push(format!("satisfiable {key}"));
+            } else {
+                let env = make_env(&spec.vars);
+                let pred = expr::to_smt(&spec.expr, &env)?;
+                jobs.push((format!("satisfiable {key}"), spec.vars.clone(), vec![pred], "sat"));
+            }
+
+            if fast_smt::prove_reject_sat(&spec.expr, &spec.vars, &self.rejects[key]) == Some(true) {
+                obligations.push(format!("reject_static {key}"));
+            } else {
+                let env = make_env(&spec.vars);
+                let pred = expr::to_smt(&spec.expr, &env)?;
+                let mut mut_terms = Vec::new();
+                for (field, val) in &self.rejects[key] {
+                    mut_terms.push(format!("(= {} {})", env[field], val.to_smt()?));
+                }
+                mut_terms.push(crate::json::s1("not", &pred));
+                jobs.push((format!("reject_static {key}"), spec.vars.clone(), mut_terms, "sat"));
+            }
+        }
+
+        // 3. Monotonicity against parent (`extends`) and optional `--against` baseline
+        let mut targets: Vec<(String, &Contract)> = Vec::new();
+        if let Some(p) = &self.parent {
+            targets.push((format!("extends:{}", p.name), p.as_ref()));
+        }
+        if let Some(b) = baseline {
+            targets.push((format!("against:{}", b.name), b));
+        }
+
+        for (tag, prev) in targets {
+            for (skey, pglobs) in &prev.sources {
+                let cglobs = self
+                    .sources
+                    .get(skey)
+                    .ok_or_else(|| format!("{tag}: dropped sources {skey:?}"))?;
+                if !is_subset(pglobs, cglobs) {
+                    return Err(format!(
+                        "{tag}: narrowed sources {skey:?} (dropped {:?})",
+                        missing_items(pglobs, cglobs)
+                    ));
+                }
+            }
+            for (fkey, pforb) in &prev.forbids {
+                let cforb = self
+                    .forbids
+                    .get(fkey)
+                    .ok_or_else(|| format!("{tag}: dropped forbid {fkey:?}"))?;
+                if cforb.mode != pforb.mode || cforb.target != pforb.target {
+                    return Err(format!("{tag}: changed mode/target of forbid {fkey:?}"));
+                }
+                if !is_subset(&pforb.patterns, &cforb.patterns) {
+                    return Err(format!("{tag}: weakened forbid {fkey:?}"));
+                }
+                obligations.push(format!("preserve_forbid {fkey} ({tag})"));
+            }
+            for (akey, pspec) in &prev.jsons {
+                let cspec = self
+                    .jsons
+                    .get(akey)
+                    .ok_or_else(|| format!("{tag}: dropped json {akey:?}"))?;
+                if !is_subset(&pspec.fresh_after, &cspec.fresh_after) {
+                    return Err(format!("{tag}: dropped fresh_after on json {akey:?}"));
+                }
+            }
+            for (akey, pspec) in &prev.files {
+                let cspec = self
+                    .files
+                    .get(akey)
+                    .ok_or_else(|| format!("{tag}: dropped files {akey:?}"))?;
+                if !is_subset(&pspec.fresh_after, &cspec.fresh_after) {
+                    return Err(format!("{tag}: dropped fresh_after on files {akey:?}"));
+                }
+            }
+            for (akey, pspec) in &prev.images {
+                let cspec = self
+                    .images
+                    .get(akey)
+                    .ok_or_else(|| format!("{tag}: dropped image {akey:?}"))?;
+                if !is_subset(&pspec.fresh_after, &cspec.fresh_after) {
+                    return Err(format!("{tag}: dropped fresh_after on image {akey:?}"));
+                }
+            }
+            for (akey, pspec) in &prev.oracles {
+                let cspec = self
+                    .oracles
+                    .get(akey)
+                    .ok_or_else(|| format!("{tag}: dropped oracle {akey:?}"))?;
+                if !is_subset(&pspec.fresh_after, &cspec.fresh_after) {
+                    return Err(format!("{tag}: dropped fresh_after on oracle {akey:?}"));
+                }
+                if cspec.min_families < pspec.min_families {
+                    return Err(format!("{tag}: lowered min_families on oracle {akey:?}"));
+                }
+                if let Some(pmax) = pspec.max_spotted {
+                    match cspec.max_spotted {
+                        Some(cmax) if cmax <= pmax => {}
+                        _ => return Err(format!("{tag}: weakened max_spotted on oracle {akey:?}")),
+                    }
+                }
+            }
+            for (ckey, pchk) in &prev.checks {
+                let cchk = self
+                    .checks
+                    .get(ckey)
+                    .ok_or_else(|| format!("{tag}: dropped check {ckey:?}"))?;
+                let mut merged = pchk.vars.clone();
+                for (v, k) in &cchk.vars {
+                    if let Some(pk) = merged.get(v) {
+                        if pk != k {
+                            return Err(format!("{tag}: type mismatch on {v} in {ckey}"));
+                        }
+                    }
+                    merged.insert(v.clone(), *k);
+                }
+                let env = make_env(&merged);
+                if fast_smt::prove_monotonic_unsat(&cchk.expr, &pchk.expr, &merged) == Some(true) {
+                    obligations.push(format!("monotonic {ckey} ({tag})"));
+                } else {
+                    let p_smt = expr::to_smt(&pchk.expr, &env)?;
+                    let c_smt = expr::to_smt(&cchk.expr, &env)?;
+                    jobs.push((
+                        format!("monotonic {ckey} ({tag})"),
+                        merged,
+                        vec![c_smt, crate::json::s1("not", &p_smt)],
+                        "unsat",
+                    ));
+                }
+            }
+        }
+
+        // Only invoke Z3 when at least one complex/multi-variable/failing obligation requires it
+        let solver_ver = if jobs.is_empty() {
+            "law-exact-rational-v1".to_string()
+        } else {
+            let mut batch = String::from("(set-option :timeout 3000)\n(get-info :version)\n");
+            for (_, vars, terms, _) in &jobs {
+                let env = make_env(vars);
+                batch.push_str("(push)\n");
+                for (v, k) in vars {
+                    batch.push_str(&format!("(declare-const {} {})\n", env[v], k.smt_sort()));
+                }
+                for t in terms {
+                    batch.push_str(&format!("(assert {t})\n"));
+                }
+                batch.push_str("(check-sat)\n(pop)\n");
+            }
+            let all_lines = run_z3(&batch)?;
+            let raw_ver = all_lines
+                .first()
+                .ok_or_else(|| "missing z3 version line".to_string())?;
+            let ver = parse_z3_info_version(raw_ver);
+            let answers = &all_lines[1..];
+            if answers.len() != jobs.len() {
+                return Err(format!(
+                    "incomplete solver response ({} != {})",
+                    answers.len(),
+                    jobs.len()
+                ));
+            }
+            for ((label, vars, terms, expected), raw_status) in jobs.into_iter().zip(answers.iter()) {
+                let status = raw_status.trim();
+                if status != expected {
+                    let mut detail = status.to_string();
+                    if status == "sat" && !vars.is_empty() {
+                        let env = make_env(&vars);
+                        let mut w = String::from("(set-option :timeout 3000)\n");
+                        for (v, k) in &vars {
+                            w.push_str(&format!("(declare-const {} {})\n", env[v], k.smt_sort()));
+                        }
+                        for t in &terms {
+                            w.push_str(&format!("(assert {t})\n"));
+                        }
+                        let vals: Vec<&str> = env.values().map(String::as_str).collect();
+                        w.push_str(&format!("(check-sat)\n(get-value ({}))\n", vals.join(" ")));
+                        if let Ok(lines) = run_z3(&w) {
+                            detail = lines.join(" ");
+                        }
+                    }
+                    return Err(format!("{label}: expected {expected}, got {detail}"));
+                }
+                obligations.push(label);
+            }
+            ver
+        };
+
+        Ok((obligations, solver_ver))
+    }
+
+    pub fn evaluate_workspace(
+        &self,
+        root: &Path,
+        artifacts: Option<&Path>,
+    ) -> Result<LiveReport, String> {
+        let mut obligations = Vec::new();
+        let mut source_files: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        let mut source_bytes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+        let mut file_sets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        let mut json_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut json_docs: BTreeMap<String, Json> = BTreeMap::new();
+        let mut image_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut loaded_images: BTreeMap<String, RgbImage> = BTreeMap::new();
+        let mut oracle_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut oracle_docs: BTreeMap<String, Json> = BTreeMap::new();
+        let mut artifact_digests: BTreeMap<String, Json> = BTreeMap::new();
+
+        for (name, globs) in &self.sources {
+            let mut matched = BTreeSet::new();
+            for g in globs {
+                for p in expand_glob(g, root, artifacts)? {
+                    matched.insert(p);
+                }
+            }
+            if matched.is_empty() {
+                return Err(format!("sources {name}: matched 0 files ({globs:?})"));
+            }
+            let list: Vec<PathBuf> = matched.into_iter().collect();
+            let digest = digest_file_set_cached(&list, &mut source_bytes)?;
+            let mut entry = BTreeMap::new();
+            entry.insert("count".into(), Json::Num(list.len() as f64));
+            entry.insert("sha256".into(), Json::Str(digest));
+            artifact_digests.insert(format!("sources:{name}"), Json::Obj(entry));
+            source_files.insert(name.clone(), list);
+        }
+
+        for (name, spec) in &self.files {
+            let list = expand_glob(&spec.path, root, artifacts)?;
+            if list.is_empty() {
+                return Err(format!("files {name}: matched 0 files ({})", spec.path));
+            }
+            let digest = digest_file_set(&list)?;
+            let mut entry = BTreeMap::new();
+            entry.insert("count".into(), Json::Num(list.len() as f64));
+            entry.insert("sha256".into(), Json::Str(digest));
+            artifact_digests.insert(format!("files:{name}"), Json::Obj(entry));
+            file_sets.insert(name.clone(), list);
+        }
+
+        for (name, spec) in &self.jsons {
+            let p = resolve_single_file(&spec.path, root, artifacts)?;
+            let bytes = fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!("invalid UTF-8 in {}", p.display()))?;
+            let doc = json::parse_strict(text)?;
+            let mut entry = BTreeMap::new();
+            entry.insert("path".into(), Json::Str(p.display().to_string()));
+            entry.insert("sha256".into(), Json::Str(sha256_hex(&bytes)));
+            artifact_digests.insert(format!("json:{name}"), Json::Obj(entry));
+            json_paths.insert(name.clone(), p);
+            json_docs.insert(name.clone(), doc);
+        }
+
+        for (name, spec) in &self.images {
+            let p = resolve_single_file(&spec.path, root, artifacts)?;
+            let bytes = fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            let img = RgbImage::load_png(&p)?;
+            let mut entry = BTreeMap::new();
+            entry.insert("path".into(), Json::Str(p.display().to_string()));
+            entry.insert("sha256".into(), Json::Str(sha256_hex(&bytes)));
+            entry.insert("width".into(), Json::Num(img.width as f64));
+            entry.insert("height".into(), Json::Num(img.height as f64));
+            artifact_digests.insert(format!("image:{name}"), Json::Obj(entry));
+            image_paths.insert(name.clone(), p);
+            loaded_images.insert(name.clone(), img);
+        }
+
+        for (name, spec) in &self.oracles {
+            let p = resolve_single_file(&spec.path, root, artifacts)?;
+            let bytes = fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!("invalid UTF-8 in {}", p.display()))?;
+            let doc = json::parse_strict(text)?;
+            let mut entry = BTreeMap::new();
+            entry.insert("path".into(), Json::Str(p.display().to_string()));
+            entry.insert("sha256".into(), Json::Str(sha256_hex(&bytes)));
+            artifact_digests.insert(format!("oracle:{name}"), Json::Obj(entry));
+            oracle_paths.insert(name.clone(), p);
+            oracle_docs.insert(name.clone(), doc);
+        }
+
+        let mtimes_of = |artifact_name: &str| -> Result<Vec<(PathBuf, SystemTime)>, String> {
+            let paths: Vec<PathBuf> = if let Some(v) = source_files.get(artifact_name) {
+                v.clone()
+            } else if let Some(v) = file_sets.get(artifact_name) {
+                v.clone()
+            } else if let Some(p) = json_paths.get(artifact_name) {
+                vec![p.clone()]
+            } else if let Some(p) = image_paths.get(artifact_name) {
+                vec![p.clone()]
+            } else if let Some(p) = oracle_paths.get(artifact_name) {
+                vec![p.clone()]
+            } else {
+                return Err(format!("unknown artifact {artifact_name:?}"));
+            };
+            let mut out = Vec::with_capacity(paths.len());
+            for p in paths {
+                let m = fs::metadata(&p)
+                    .and_then(|md| md.modified())
+                    .map_err(|e| format!("cannot stat {}: {e}", p.display()))?;
+                out.push((p, m));
+            }
+            Ok(out)
+        };
+
+        // 2. Enforce freshness lineage
+        let mut fresh_pairs: Vec<(&str, &[String])> = Vec::new();
+        for (k, v) in &self.jsons {
+            fresh_pairs.push((k, &v.fresh_after));
+        }
+        for (k, v) in &self.files {
+            fresh_pairs.push((k, &v.fresh_after));
+        }
+        for (k, v) in &self.images {
+            fresh_pairs.push((k, &v.fresh_after));
+        }
+        for (k, v) in &self.oracles {
+            fresh_pairs.push((k, &v.fresh_after));
+        }
+        for (name, deps) in fresh_pairs {
+            if deps.is_empty() {
+                continue;
+            }
+            let out_m = mtimes_of(name)?;
+            let (oldest_p, oldest_t) = out_m
+                .iter()
+                .min_by_key(|(_, t)| *t)
+                .ok_or_else(|| format!("no files for {name}"))?;
+            for dep in deps {
+                let dep_m = mtimes_of(dep)?;
+                let (newest_p, newest_t) = dep_m
+                    .iter()
+                    .max_by_key(|(_, t)| *t)
+                    .ok_or_else(|| format!("no files for {dep}"))?;
+                if let Ok(delta) = newest_t.duration_since(*oldest_t) {
+                    if delta > Duration::from_millis(1) {
+                        return Err(format!(
+                            "stale artifact {name}: {} is {:.2}s newer than {}",
+                            newest_p.display(),
+                            delta.as_secs_f64(),
+                            oldest_p.display()
+                        ));
+                    }
+                }
+                obligations.push(format!("fresh {name} after {dep}"));
+            }
+        }
+
+        // 3. Enforce structural anti-shortcut source bans (single 4-thread parallel pass, zero tok_cache map)
+        let mut unique_paths: Vec<&Path> = Vec::new();
+        let mut need_lex: Vec<bool> = Vec::new();
+        for spec in self.forbids.values() {
+            for src_path in &source_files[&spec.target] {
+                let p = src_path.as_path();
+                if let Some(pos) = unique_paths.iter().position(|&x| x == p) {
+                    if spec.mode.is_lexed() {
+                        need_lex[pos] = true;
+                    }
+                } else {
+                    unique_paths.push(p);
+                    need_lex.push(spec.mode.is_lexed());
+                }
+            }
+        }
+        let check_one_file = |src_path: &Path, do_lex: bool| -> Result<(), String> {
+            let bytes = source_bytes
+                .get(src_path)
+                .ok_or_else(|| format!("missing cached source {}", src_path.display()))?;
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| format!("cannot read UTF-8 source {}: {e}", src_path.display()))?;
+            let toks = if do_lex {
+                Some(lexer::lex_source(text, LangStyle::from_path(src_path)))
+            } else {
+                None
+            };
+            for (key, spec) in &self.forbids {
+                if !source_files[&spec.target]
+                    .iter()
+                    .any(|p| p.as_path() == src_path)
+                {
+                    continue;
+                }
+                if spec.mode.is_lexed() {
+                    let t = toks.as_ref().unwrap();
+                    for pat in &spec.patterns {
+                        if let Some(lineno) = forbid_matches_tokens(spec.mode, pat, t) {
+                            return Err(format!(
+                                "forbid {key} violated in {}:{} (matched {} {pat:?})",
+                                src_path.display(),
+                                lineno,
+                                spec.mode.as_str()
+                            ));
+                        }
+                    }
+                } else {
+                    for pat in &spec.patterns {
+                        if matches!(spec.mode, ForbidMode::Text | ForbidMode::Symbol)
+                            && !text.contains(pat.as_str())
+                        {
+                            continue;
+                        }
+                        for (idx, line) in text.lines().enumerate() {
+                            if forbid_matches_line(spec.mode, pat, line) {
+                                return Err(format!(
+                                    "forbid {key} violated in {}:{} (matched {} {pat:?})",
+                                    src_path.display(),
+                                    idx + 1,
+                                    spec.mode.as_str()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        if unique_paths.len() >= 4 {
+            let items: Vec<(&Path, bool)> = unique_paths
+                .iter()
+                .copied()
+                .zip(need_lex.iter().copied())
+                .collect();
+            let n_threads = items.len().min(6);
+            let items_ref = &items;
+            let errs: Vec<Result<(), String>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for tid in 0..n_threads {
+                    handles.push(s.spawn(move || -> Result<(), String> {
+                        for idx in (tid..items_ref.len()).step_by(n_threads) {
+                            let (p, do_lex) = items_ref[idx];
+                            check_one_file(p, do_lex)?;
+                        }
+                        Ok(())
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("forbid worker"))
+                    .collect()
+            });
+            for res in errs {
+                res?;
+            }
+        } else {
+            for (&p, &do_lex) in unique_paths.iter().zip(need_lex.iter()) {
+                check_one_file(p, do_lex)?;
+            }
+        }
+        for key in self.forbids.keys() {
+            obligations.push(format!("forbid {key}"));
+        }
+
+        // 4. Evaluate measures & ratchets + live reject anti-vacuity mutations
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (k, v) in &source_files {
+            counts.insert(k.clone(), v.len());
+        }
+        for (k, v) in &file_sets {
+            counts.insert(k.clone(), v.len());
+        }
+
+        // Precompute image probe values referenced across checks
+        let mut probe_vals: BTreeMap<String, f64> = BTreeMap::new();
+        for spec in self.checks.values() {
+            for var in spec.vars.keys() {
+                if probe_vals.contains_key(var) {
+                    continue;
+                }
+                if let Some(v) = compute_image_probe(var, &loaded_images)? {
+                    probe_vals.insert(var.clone(), v);
+                }
+            }
+        }
+
+        let mut measurements: BTreeMap<String, Json> = BTreeMap::new();
+        for (key, spec) in &self.checks {
+            let vals = extract_values(&spec.vars, &json_docs, &counts, &probe_vals)?;
+            let ok = match expr::eval(&spec.expr, &vals)? {
+                Val::Bool(b) => b,
+                _ => return Err(format!("check {key} did not evaluate to bool")),
+            };
+            if !ok {
+                return Err(format!(
+                    "{} {key} failed: {} with {:?}",
+                    spec.kind, spec.expr_src, vals
+                ));
+            }
+            let mut m_obj = BTreeMap::new();
+            for (vk, vv) in &vals {
+                m_obj.insert(
+                    vk.clone(),
+                    match vv {
+                        Val::Num(n) => Json::Num(*n),
+                        Val::Bool(b) => Json::Bool(*b),
+                        Val::Str(s) => Json::Str(s.clone()),
+                    },
+                );
+            }
+            measurements.insert(key.clone(), Json::Obj(m_obj));
+            obligations.push(format!("{} {key}", spec.kind));
+
+            // Live anti-vacuity: mutating the REAL observed JSON / probe must break this check
+            let mut mut_docs = json_docs.clone();
+            let mut mut_counts = counts.clone();
+            let mut mut_probes = probe_vals.clone();
+            for (field, bad_val) in &self.rejects[key] {
+                if let Some(target) = field.strip_prefix("count(").and_then(|s| s.strip_suffix(')')) {
+                    if let Scalar::Num(n, _) = bad_val {
+                        mut_counts.insert(target.to_string(), (*n).max(0.0) as usize);
+                    }
+                } else if mut_probes.contains_key(field) {
+                    if let Scalar::Num(n, _) = bad_val {
+                        mut_probes.insert(field.clone(), *n);
+                    }
+                } else {
+                    let mut segs = field.split('.');
+                    let root_name = segs.next().unwrap();
+                    let rest: Vec<&str> = segs.collect();
+                    let doc = mut_docs
+                        .get_mut(root_name)
+                        .ok_or_else(|| format!("missing json {root_name}"))?;
+                    set_json_path(doc, &rest, scalar_to_json(bad_val), field)?;
+                }
+            }
+            let mut_vals = extract_values(&spec.vars, &mut_docs, &mut_counts, &mut_probes)?;
+            let mut_ok = match expr::eval(&spec.expr, &mut_vals)? {
+                Val::Bool(b) => b,
+                _ => return Err(format!("reject_live {key} did not evaluate to bool")),
+            };
+            if mut_ok {
+                return Err(format!(
+                    "reject_live {key} failed: mutated receipt {:?} still passed {}",
+                    mut_vals, spec.expr_src
+                ));
+            }
+            obligations.push(format!("reject_live {key}"));
+        }
+
+        // 5. Cross-family blind oracle checks
+        let mut oracle_summary: BTreeMap<String, Json> = BTreeMap::new();
+        for (key, spec) in &self.oracles {
+            let doc = &oracle_docs[key];
+            let obj = doc
+                .as_obj()
+                .ok_or_else(|| format!("oracle {key}: expected JSON object"))?;
+            let votes = obj
+                .get("votes")
+                .and_then(Json::as_arr)
+                .ok_or_else(|| format!("oracle {key}: missing votes list"))?;
+            let mut ok_families = BTreeSet::new();
+            let mut tells = Vec::new();
+            for v in votes {
+                if let Some(vo) = v.as_obj() {
+                    if vo.get("status").and_then(Json::as_str) == Some("ok") {
+                        if let Some(fam) = vo.get("family").and_then(Json::as_str) {
+                            if !fam.is_empty() {
+                                ok_families.insert(fam.to_string());
+                            }
+                        }
+                    }
+                    if let Some(tell) = vo
+                        .get("verdict")
+                        .and_then(Json::as_obj)
+                        .and_then(|vd| vd.get("number_one_cg_tell"))
+                        .and_then(Json::as_str)
+                    {
+                        if !tell.is_empty() {
+                            tells.push(Json::Str(tell.to_string()));
+                        }
+                    }
+                }
+            }
+            let fam_list: Vec<String> = ok_families.into_iter().collect();
+            if fam_list.len() < spec.min_families {
+                return Err(format!(
+                    "oracle {key}: only {} distinct ok families ({:?}), need >= {}",
+                    fam_list.len(),
+                    fam_list,
+                    spec.min_families
+                ));
+            }
+            let spotted = match obj.get("spotted_count") {
+                Some(Json::Int(i)) => Some(*i as i64),
+                Some(Json::Num(n)) if n.fract() == 0.0 => Some(*n as i64),
+                _ => None,
+            };
+            if let Some(max_s) = spec.max_spotted {
+                let s_val = spotted
+                    .ok_or_else(|| format!("oracle {key}: missing integer spotted_count"))?;
+                if s_val > max_s {
+                    return Err(format!(
+                        "oracle {key}: spotted_count {s_val} exceeds max_spotted {max_s}"
+                    ));
+                }
+            }
+            let mut o_map = BTreeMap::new();
+            o_map.insert(
+                "distinct_ok_families".into(),
+                Json::Arr(fam_list.into_iter().map(Json::Str).collect()),
+            );
+            o_map.insert(
+                "spotted_count".into(),
+                match spotted {
+                    Some(n) => Json::Num(n as f64),
+                    None => Json::Null,
+                },
+            );
+            o_map.insert(
+                "max_spotted".into(),
+                match spec.max_spotted {
+                    Some(n) => Json::Num(n as f64),
+                    None => Json::Null,
+                },
+            );
+            o_map.insert("top_tells".into(), Json::Arr(tells));
+            oracle_summary.insert(key.clone(), Json::Obj(o_map));
+            obligations.push(format!("oracle {key}"));
+        }
+
+        Ok(LiveReport {
+            obligations,
+            artifacts: artifact_digests,
+            measurements,
+            oracles: oracle_summary,
+        })
+    }
+}
+
+pub struct LiveReport {
+    pub obligations: Vec<String>,
+    pub artifacts: BTreeMap<String, Json>,
+    pub measurements: BTreeMap<String, Json>,
+    pub oracles: BTreeMap<String, Json>,
+}
+
+fn split_reject_items(raw: &str) -> Result<Vec<String>, String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quote {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = !in_quote;
+            cur.push(ch);
+            continue;
+        }
+        if !in_quote {
+            if ch == '(' {
+                paren_depth += 1;
+            } else if ch == ')' && paren_depth > 0 {
+                paren_depth -= 1;
+            } else if ch == ',' && paren_depth == 0 {
+                items.push(cur.trim().to_string());
+                cur.clear();
+                continue;
+            }
+        }
+        cur.push(ch);
+    }
+    if in_quote {
+        return Err("unterminated string in reject clause".into());
+    }
+    if !cur.trim().is_empty() {
+        items.push(cur.trim().to_string());
+    }
+    Ok(items)
+}
+
+fn normalize_reject_field(raw: &str) -> String {
+    if raw.contains('(') && raw.ends_with(')') {
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn make_env(vars: &BTreeMap<String, Kind>) -> BTreeMap<String, String> {
+    crate::json::bmap(
+        vars.keys()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), format!("v_{i}"))),
+    )
+}
+
+const Z3_PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(crate) fn run_z3(script: &str) -> Result<Vec<String>, String> {
+    let mut child = Command::new("z3")
+        .args(["-in", "-smt2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch z3: {e}"))?;
+
+    // Drain stdout/stderr concurrently so large models cannot deadlock pipes
+    let mut stdout_pipe = child.stdout.take().ok_or_else(|| "missing z3 stdout".to_string())?;
+    let mut stderr_pipe = child.stderr.take().ok_or_else(|| "missing z3 stderr".to_string())?;
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(script.as_bytes()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed writing to z3: {e}"));
+        }
+    }
+
+    // Bounded wait with explicit kill-on-timeout so a hung solver can never stall an agent turn
+    let deadline = Instant::now() + Z3_PROCESS_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("z3 solver timed out after 20s".into());
+                }
+                thread::sleep(Duration::from_micros(250));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting for z3: {e}"));
+            }
+        }
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&out_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&err_bytes).to_string();
+    if !status.success() || !stderr.trim().is_empty() {
+        let msg = format!("{stderr}{stdout}");
+        return Err(format!("solver failure {}", &msg[..msg.len().min(300)]));
+    }
+    Ok(stdout.lines().map(String::from).collect())
+}
+
+pub(crate) fn parse_z3_info_version(line: &str) -> String {
+    if let Some(start) = line.find('"') {
+        if let Some(end) = line[start + 1..].find('"') {
+            return format!("Z3 version {}", &line[start + 1..start + 1 + end]);
+        }
+    }
+    line.trim().to_string()
+}
+
+fn synthetic_violation(mode: ForbidMode, pat: &str) -> String {
+    match mode {
+        ForbidMode::Quoted | ForbidMode::StringLit => format!("let bad = \"{pat}\";"),
+        ForbidMode::Symbol | ForbidMode::CodeSymbol => format!("let x = {pat};"),
+        ForbidMode::Call => format!("let x = {pat}();"),
+        ForbidMode::Text | ForbidMode::IText => format!("// {pat}"),
+    }
+}
+
+fn forbid_matches_tokens(mode: ForbidMode, pat: &str, toks: &[lexer::LexToken<'_>]) -> Option<usize> {
+    for t in toks {
+        let hit = match (mode, t.kind) {
+            (ForbidMode::CodeSymbol, LexKind::Ident) => t.text == pat,
+            (ForbidMode::Call, LexKind::Call) => t.text == pat,
+            (ForbidMode::StringLit, LexKind::StringLit) => t.text.eq_ignore_ascii_case(pat),
+            _ => false,
+        };
+        if hit {
+            return Some(t.line);
+        }
+    }
+    None
+}
+
+fn forbid_matches_lexed(mode: ForbidMode, pat: &str, text: &str, style: LangStyle) -> Option<usize> {
+    let toks = lexer::lex_source(text, style);
+    forbid_matches_tokens(mode, pat, &toks)
+}
+
+fn compute_image_probe(var: &str, images: &BTreeMap<String, RgbImage>) -> Result<Option<f64>, String> {
+    let Some(open) = var.find('(') else {
+        return Ok(None);
+    };
+    if !var.ends_with(')') {
+        return Ok(None);
+    }
+    let fn_name = &var[..open];
+    let inner = &var[open + 1..var.len() - 1];
+    match fn_name {
+        "width" => Ok(Some(images[inner].width as f64)),
+        "height" => Ok(Some(images[inner].height as f64)),
+        "mean_luma" => Ok(Some(images[inner].luma_stats().0)),
+        "min_luma" => Ok(Some(images[inner].luma_stats().1)),
+        "max_luma" => Ok(Some(images[inner].luma_stats().2)),
+        "pixel_rmse" => {
+            let (a, b) = inner
+                .split_once(',')
+                .ok_or_else(|| format!("invalid pixel_rmse probe {var}"))?;
+            Ok(Some(images[a].pixel_rmse(&images[b])?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn forbid_matches_line(mode: ForbidMode, pat: &str, line: &str) -> bool {
+    match mode {
+        ForbidMode::Text => line.contains(pat),
+        ForbidMode::IText => line.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()),
+        ForbidMode::Symbol => {
+            let lb = line.as_bytes();
+            let pb = pat.as_bytes();
+            if pb.is_empty() || pb.len() > lb.len() {
+                return false;
+            }
+            let mut pos = 0;
+            while let Some(idx) = line[pos..].find(pat) {
+                let start = pos + idx;
+                let end = start + pb.len();
+                let left_ok = start == 0 || !is_ident_byte(lb[start - 1]);
+                let right_ok = end == lb.len() || !is_ident_byte(lb[end]);
+                if left_ok && right_ok {
+                    return true;
+                }
+                pos = start + 1;
+            }
+            false
+        }
+        ForbidMode::Quoted => {
+            let lower_line = line.to_ascii_lowercase();
+            let lower_pat = pat.to_ascii_lowercase();
+            let double = format!("\"{lower_pat}\"");
+            let single = format!("'{lower_pat}'");
+            lower_line.contains(&double) || lower_line.contains(&single)
+        }
+        ForbidMode::CodeSymbol | ForbidMode::Call | ForbidMode::StringLit => false,
+    }
+}
+
+fn resolve_base_and_rel(
+    raw: &str,
+    root: &Path,
+    artifacts: Option<&Path>,
+) -> Result<(PathBuf, String), String> {
+    let (base, rel) = if let Some(rest) = raw.strip_prefix("@artifacts/") {
+        let arts = artifacts.ok_or_else(|| format!("{raw:?} requires --artifacts <dir>"))?;
+        (
+            fs::canonicalize(arts)
+                .map_err(|e| format!("cannot resolve --artifacts {}: {e}", arts.display()))?,
+            rest.to_string(),
+        )
+    } else {
+        (
+            fs::canonicalize(root)
+                .map_err(|e| format!("cannot resolve --root {}: {e}", root.display()))?,
+            raw.to_string(),
+        )
+    };
+    let rel_path = Path::new(&rel);
+    if rel_path.is_absolute() {
+        return Err(format!("absolute paths are forbidden in contracts: {raw:?}"));
+    }
+    for comp in rel_path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!("parent traversal '..' is forbidden in contracts: {raw:?}"));
+        }
+    }
+    Ok((base, rel))
+}
+
+fn resolve_single_file(raw: &str, root: &Path, artifacts: Option<&Path>) -> Result<PathBuf, String> {
+    let (base, rel) = resolve_base_and_rel(raw, root, artifacts)?;
+    let joined = base.join(&rel);
+    let canon = fs::canonicalize(&joined)
+        .map_err(|_| format!("missing artifact file: {}", joined.display()))?;
+    if !canon.starts_with(&base) {
+        return Err(format!("file escapes root: {raw:?}"));
+    }
+    if !canon.is_file() {
+        return Err(format!("missing artifact file: {}", canon.display()));
+    }
+    Ok(canon)
+}
+
+fn expand_glob(raw: &str, root: &Path, artifacts: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    let (base, rel) = resolve_base_and_rel(raw, root, artifacts)?;
+    let pat_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() {
+        return Err(format!("empty glob {raw:?}"));
+    }
+    // Walk only from the literal non-wildcard prefix directory for speed
+    let mut prefix = base.clone();
+    let mut split_idx = 0;
+    while split_idx < pat_segs.len() && !has_wild(pat_segs[split_idx]) {
+        prefix.push(pat_segs[split_idx]);
+        split_idx += 1;
+    }
+    let mut matched = Vec::new();
+    if split_idx == pat_segs.len() {
+        if prefix.is_file() {
+            let canon = fs::canonicalize(&prefix)
+                .map_err(|e| format!("cannot resolve {}: {e}", prefix.display()))?;
+            if !canon.starts_with(&base) {
+                return Err(format!("matched path escapes root: {}", canon.display()));
+            }
+            matched.push(canon);
+        }
+        return Ok(matched);
+    }
+    if !prefix.exists() {
+        return Ok(matched);
+    }
+    let rem_segs = &pat_segs[split_idx..];
+    walk_collect(&prefix, &prefix, rem_segs, &base, &mut matched)?;
+    matched.sort_unstable();
+    matched.dedup();
+    Ok(matched)
+}
+
+fn has_wild(seg: &str) -> bool {
+    seg.contains('*') || seg.contains('?')
+}
+
+fn walk_collect(
+    start_dir: &Path,
+    cur_dir: &Path,
+    rem_segs: &[&str],
+    base: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = match fs::read_dir(cur_dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(()),
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            // Only recurse if remaining pattern can match deeper paths
+            if rem_segs.len() > 1 || rem_segs.contains(&"**") {
+                walk_collect(start_dir, &p, rem_segs, base, out)?;
+            }
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(start_dir) {
+                let path_segs: Vec<String> = rel
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                let refs: Vec<&str> = path_segs.iter().map(String::as_str).collect();
+                if glob_match_segments(rem_segs, &refs) {
+                    let canon = fs::canonicalize(&p)
+                        .map_err(|e| format!("cannot resolve {}: {e}", p.display()))?;
+                    if !canon.starts_with(base) {
+                        return Err(format!("matched path escapes root: {}", canon.display()));
+                    }
+                    out.push(canon);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        // Match 0 or more directory segments
+        if glob_match_segments(&pat[1..], path) {
+            return true;
+        }
+        if !path.is_empty() && glob_match_segments(pat, &path[1..]) {
+            return true;
+        }
+        return false;
+    }
+    if path.is_empty() {
+        return false;
+    }
+    wildcard_match(pat[0], path[0]) && glob_match_segments(&pat[1..], &path[1..])
+}
+
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut match_idx) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn digest_file_set(paths: &[PathBuf]) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(paths.len());
+    for p in paths {
+        let bytes = fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+        let name = p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+        parts.push(format!("{name}:{}", sha256_hex(&bytes)));
+    }
+    Ok(sha256_hex(parts.join("\n").as_bytes()))
+}
+
+fn digest_file_set_cached(
+    paths: &[PathBuf],
+    cache: &mut BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<String, String> {
+    if paths.len() >= 4 {
+        let n_threads = paths.len().min(6);
+        let cache_ref = &*cache;
+        let loaded: Result<Vec<Vec<(usize, Option<(PathBuf, Vec<u8>)>, String)>>, String> =
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for tid in 0..n_threads {
+                    handles.push(s.spawn(
+                        move || -> Result<Vec<(usize, Option<(PathBuf, Vec<u8>)>, String)>, String> {
+                            let mut out = Vec::new();
+                            for idx in (tid..paths.len()).step_by(n_threads) {
+                                let p = &paths[idx];
+                                let name = p
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy())
+                                    .unwrap_or_default();
+                                if let Some(existing) = cache_ref.get(p) {
+                                    out.push((idx, None, format!("{name}:{}", sha256_hex(existing))));
+                                } else {
+                                    let bytes = fs::read(p)
+                                        .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+                                    let digest = format!("{name}:{}", sha256_hex(&bytes));
+                                    out.push((idx, Some((p.clone(), bytes)), digest));
+                                }
+                            }
+                            Ok(out)
+                        },
+                    ));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("digest worker"))
+                    .collect()
+            });
+        let mut parts = vec![String::new(); paths.len()];
+        for batch in loaded? {
+            for (idx, opt_entry, part) in batch {
+                if let Some((p, bytes)) = opt_entry {
+                    cache.insert(p, bytes);
+                }
+                parts[idx] = part;
+            }
+        }
+        return Ok(sha256_hex(parts.join("\n").as_bytes()));
+    }
+    let mut parts = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !cache.contains_key(p) {
+            let bytes = fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            cache.insert(p.clone(), bytes);
+        }
+        let bytes = &cache[p];
+        let name = p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+        parts.push(format!("{name}:{}", sha256_hex(bytes)));
+    }
+    Ok(sha256_hex(parts.join("\n").as_bytes()))
+}
+
+fn lookup_json_path<'a>(doc: &'a Json, segs: &[&str], full: &str) -> Result<&'a Json, String> {
+    let mut cur = doc;
+    for s in segs {
+        cur = cur
+            .as_obj()
+            .and_then(|m| m.get(*s))
+            .ok_or_else(|| format!("missing JSON field {full}"))?;
+    }
+    Ok(cur)
+}
+
+fn set_json_path(doc: &mut Json, segs: &[&str], val: Json, full: &str) -> Result<(), String> {
+    if segs.is_empty() {
+        return Err(format!("empty field path {full}"));
+    }
+    let mut cur = doc;
+    for s in &segs[..segs.len() - 1] {
+        cur = match cur {
+            Json::Obj(m) => m
+                .get_mut(*s)
+                .ok_or_else(|| format!("missing JSON field {full} during reject mutation"))?,
+            _ => return Err(format!("missing JSON field {full} during reject mutation")),
+        };
+    }
+    match cur {
+        Json::Obj(m) if m.contains_key(segs[segs.len() - 1]) => {
+            m.insert(segs[segs.len() - 1].to_string(), val);
+            Ok(())
+        }
+        _ => Err(format!("missing JSON field {full} during reject mutation")),
+    }
+}
+
+fn scalar_to_json(s: &Scalar) -> Json {
+    match s {
+        Scalar::Num(n, _) => Json::Num(*n),
+        Scalar::Bool(b) => Json::Bool(*b),
+        Scalar::Str(v) => Json::Str(v.clone()),
+    }
+}
+
+fn extract_values(
+    vars: &BTreeMap<String, Kind>,
+    docs: &BTreeMap<String, Json>,
+    counts: &BTreeMap<String, usize>,
+    probes: &BTreeMap<String, f64>,
+) -> Result<BTreeMap<String, Val>, String> {
+    let mut out = BTreeMap::new();
+    for (var, kind) in vars {
+        if let Some(target) = var.strip_prefix("count(").and_then(|s| s.strip_suffix(')')) {
+            let n = *counts
+                .get(target)
+                .ok_or_else(|| format!("missing count for {target}"))?;
+            out.insert(var.clone(), Val::Num(n as f64));
+        } else if let Some(&pv) = probes.get(var) {
+            out.insert(var.clone(), Val::Num(pv));
+        } else {
+            let mut segs = var.split('.');
+            let root_name = segs.next().unwrap();
+            let rest: Vec<&str> = segs.collect();
+            let doc = docs
+                .get(root_name)
+                .ok_or_else(|| format!("missing json artifact {root_name}"))?;
+            let raw = lookup_json_path(doc, &rest, var)?;
+            let typed = match (kind, raw) {
+                (Kind::Num, Json::Int(i)) => Val::Num(*i as f64),
+                (Kind::Num, Json::Num(n)) if n.is_finite() => Val::Num(*n),
+                (Kind::Num, Json::Bool(_)) => {
+                    return Err(format!("{var}: expected number, got bool"));
+                }
+                (Kind::Num, other) => {
+                    return Err(format!("{var}: expected number, got {:?}", other));
+                }
+                (Kind::Bool, Json::Bool(b)) => Val::Bool(*b),
+                (Kind::Bool, other) => {
+                    return Err(format!("{var}: expected bool, got {:?}", other));
+                }
+                (Kind::Str, Json::Str(s)) => Val::Str(s.clone()),
+                (Kind::Str, other) => {
+                    return Err(format!("{var}: expected string, got {:?}", other));
+                }
+            };
+            out.insert(var.clone(), typed);
+        }
+    }
+    Ok(out)
+}
+
+pub fn format_brief(
+    path: &Path,
+    root: Option<&Path>,
+    artifacts: Option<&Path>,
+) -> Result<String, String> {
+    let contract = Contract::load(path)?;
+    let (static_obs, _) = contract.prove_static(None)?;
+    let chain_names: Vec<String> = contract
+        .chain_digests()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# LOCKED LAW CONTRACT: {} (chain: {})\n",
+        contract.name,
+        chain_names.join(" -> ")
+    ));
+    out.push_str("# Rules are enforced fail-closed by `law` at Stop and git commit. Do not take forbidden shortcuts or leave artifacts stale.\n\n");
+
+    if !contract.sources.is_empty() {
+        out.push_str("SOURCES:\n");
+        for (k, globs) in &contract.sources {
+            out.push_str(&format!("  {k} = {}\n", globs.join(" | ")));
+        }
+        out.push('\n');
+    }
+
+    if !contract.forbids.is_empty() {
+        out.push_str("FORBIDDEN SHORTCUTS (must NOT appear in sources):\n");
+        for (k, f) in &contract.forbids {
+            let pats: Vec<String> = f.patterns.iter().map(|p| format!("{p:?}")).collect();
+            out.push_str(&format!(
+                "  - {k} [{}] {} in {}\n",
+                f.mode.as_str(),
+                pats.join(" | "),
+                f.target
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !contract.checks.is_empty() {
+        out.push_str("REQUIRED TARGETS (monotonic ratchets cannot be loosened):\n");
+        for (k, c) in &contract.checks {
+            out.push_str(&format!("  - {k} [{}] {}\n", c.kind, c.expr_src));
+        }
+        out.push('\n');
+    }
+
+    let mut fresh_lines = Vec::new();
+    for (k, j) in &contract.jsons {
+        if !j.fresh_after.is_empty() {
+            fresh_lines.push(format!(
+                "  - json   {k} = {} (fresh_after: {})\n",
+                j.path,
+                j.fresh_after.join(", ")
+            ));
+        }
+    }
+    for (k, f) in &contract.files {
+        if !f.fresh_after.is_empty() {
+            fresh_lines.push(format!(
+                "  - files  {k} = {} (fresh_after: {})\n",
+                f.path,
+                f.fresh_after.join(", ")
+            ));
+        }
+    }
+    for (k, img) in &contract.images {
+        if !img.fresh_after.is_empty() {
+            fresh_lines.push(format!(
+                "  - image  {k} = {} (fresh_after: {})\n",
+                img.path,
+                img.fresh_after.join(", ")
+            ));
+        }
+    }
+    for (k, o) in &contract.oracles {
+        let mut reqs = Vec::new();
+        if !o.fresh_after.is_empty() {
+            reqs.push(format!("fresh_after: {}", o.fresh_after.join(", ")));
+        }
+        reqs.push(format!("min_families >= {}", o.min_families));
+        if let Some(ms) = o.max_spotted {
+            reqs.push(format!("max_spotted <= {ms}"));
+        }
+        fresh_lines.push(format!(
+            "  - oracle {k} = {} ({})\n",
+            o.path,
+            reqs.join("; ")
+        ));
+    }
+    if !fresh_lines.is_empty() {
+        out.push_str("FRESHNESS & ORACLES (regenerate after editing upstream sources):\n");
+        for line in fresh_lines {
+            out.push_str(&line);
+        }
+        out.push('\n');
+    }
+
+    if let Some(r) = root {
+        match contract.evaluate_workspace(r, artifacts) {
+            Ok(live) => {
+                out.push_str(&format!(
+                    "LIVE STATUS: PASS ({} obligations verified)\n",
+                    static_obs.len() + live.obligations.len()
+                ));
+            }
+            Err(err) => {
+                out.push_str(&format!("LIVE STATUS: CURRENTLY FAILING — {err}\n"));
+            }
+        }
+    } else {
+        out.push_str(&format!(
+            "STATIC STATUS: VALID ({} static obligations proved)\n",
+            static_obs.len()
+        ));
+    }
+
+    Ok(out)
+}
+
+pub fn verify(
+    path: &Path,
+    root: Option<&Path>,
+    artifacts: Option<&Path>,
+    against: Option<&Path>,
+    need_digests: bool,
+) -> Result<Json, String> {
+    let raw_bytes =
+        fs::read(path).map_err(|e| format!("cannot read contract {}: {e}", path.display()))?;
+    let contract = Contract::load(path)?;
+    let baseline = match against {
+        Some(p) => Some(Contract::load(p)?),
+        None => None,
+    };
+    let (mut obligations, solver_ver) = contract.prove_static(baseline.as_ref())?;
+
+    let mut out = BTreeMap::new();
+    out.insert("abi".into(), Json::Str("contract".into()));
+    let chain = contract
+        .chain_digests()
+        .into_iter()
+        .map(|(l, h)| {
+            let mut m = BTreeMap::new();
+            m.insert("law".into(), Json::Str(l));
+            m.insert("sha256".into(), Json::Str(h));
+            Json::Obj(m)
+        })
+        .collect();
+    out.insert("chain".into(), Json::Arr(chain));
+    if need_digests {
+        let exe_bytes = std::env::current_exe()
+            .and_then(fs::read)
+            .unwrap_or_default();
+        out.insert("checker".into(), Json::Str(sha256_hex(&exe_bytes)));
+    }
+    out.insert("engine".into(), Json::Str("rust-native".into()));
+    out.insert("law".into(), Json::Str(contract.name.clone()));
+    out.insert("solver".into(), Json::Str(solver_ver));
+    out.insert("source".into(), Json::Str(sha256_hex(&raw_bytes)));
+    out.insert("version".into(), Json::Num(2.0));
+
+    if let Some(b) = &baseline {
+        let mut am = BTreeMap::new();
+        am.insert("law".into(), Json::Str(b.name.clone()));
+        am.insert("sha256".into(), Json::Str(b.own_digest.clone()));
+        out.insert("against".into(), Json::Obj(am));
+    }
+
+    if let Some(r) = root {
+        let live = contract.evaluate_workspace(r, artifacts)?;
+        obligations.extend(live.obligations);
+        out.insert("artifacts".into(), Json::Obj(live.artifacts));
+        out.insert("measurements".into(), Json::Obj(live.measurements));
+        out.insert("oracles".into(), Json::Obj(live.oracles));
+        out.insert("implementation".into(), Json::Str("verified".into()));
+    } else {
+        out.insert("implementation".into(), Json::Str("unmeasured".into()));
+    }
+    out.insert(
+        "obligations".into(),
+        Json::Arr(obligations.into_iter().map(Json::Str).collect()),
+    );
+    Ok(Json::Obj(out))
+}
