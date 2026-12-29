@@ -10,9 +10,11 @@ use std::path::Path;
 #[derive(Clone, Copy, PartialEq, Eq)]
 // universal-law:stateless(file-extension language comment style tag)
 pub enum LangStyle {
-    Hash,      // Python, Shell, TOML, YAML, Ruby
-    CStyle,    // JS, TS, C, C++, Go, WGSL, Metal, Java
+    Hash,      // Python, Shell, TOML, YAML, Ruby, Law
+    CStyle,    // JS, TS, C, C++, Go, WGSL, Metal, Java, Spock
     RustSwift, // Rust, Swift (nested /* /* */ */ block comments + Rust lifetimes)
+    SqlLean,   // SQL, Lean (-- line comments, /* */ and nested /- -/ block comments)
+    Tla,       // TLA+ (\* line comments, (* *) block comments)
 }
 
 impl LangStyle {
@@ -22,13 +24,17 @@ impl LangStyle {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if [".py", ".sh", ".bash", ".zsh", ".toml", ".yaml", ".yml", ".rb"]
+        if [".py", ".sh", ".bash", ".zsh", ".toml", ".yaml", ".yml", ".rb", ".law"]
             .iter()
             .any(|ext| lower.ends_with(ext))
         {
             Self::Hash
         } else if lower.ends_with(".rs") || lower.ends_with(".swift") {
             Self::RustSwift
+        } else if lower.ends_with(".sql") || lower.ends_with(".lean") {
+            Self::SqlLean
+        } else if lower.ends_with(".tla") {
+            Self::Tla
         } else {
             Self::CStyle
         }
@@ -99,15 +105,35 @@ pub fn lex_source<'a>(src: &'a str, style: LangStyle) -> Vec<LexToken<'a>> {
             }
             continue;
         }
-        if style != LangStyle::Hash && c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+        if matches!(style, LangStyle::CStyle | LangStyle::RustSwift)
+            && c == b'/'
+            && i + 1 < n
+            && b[i + 1] == b'/'
+        {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if style == LangStyle::SqlLean && c == b'-' && i + 1 < n && b[i + 1] == b'-' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if style == LangStyle::Tla && c == b'\\' && i + 1 < n && b[i + 1] == b'*' {
             while i < n && b[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
 
-        // Block comments (nested for Rust/Swift)
-        if style != LangStyle::Hash && c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+        // Block comments (nested for Rust/Swift/Lean)
+        if matches!(style, LangStyle::CStyle | LangStyle::RustSwift | LangStyle::SqlLean)
+            && c == b'/'
+            && i + 1 < n
+            && b[i + 1] == b'*'
+        {
             i += 2;
             let mut depth = 1usize;
             while i < n && depth > 0 {
@@ -122,6 +148,44 @@ pub fn lex_source<'a>(src: &'a str, style: LangStyle) -> Vec<LexToken<'a>> {
                     depth += 1;
                     i += 2;
                 } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if style == LangStyle::SqlLean && c == b'/' && i + 1 < n && b[i + 1] == b'-' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if b[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if b[i] == b'/' && i + 1 < n && b[i + 1] == b'-' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'-' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if style == LangStyle::Tla && c == b'(' && i + 1 < n && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if b[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if b[i] == b'(' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b')' {
                     depth -= 1;
                     i += 2;
                 } else {
@@ -375,6 +439,313 @@ pub fn lex_source<'a>(src: &'a str, style: LangStyle) -> Vec<LexToken<'a>> {
             _ => {}
         }
     }
+    out
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq, Eq)]
+pub enum StructTokKind<'a> {
+    Ident(&'a str),
+    Str(Cow<'a, str>),
+    Punct(u8),
+    ColonColon,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct StructToken<'a> {
+    pub line: usize,
+    pub kind: StructTokKind<'a>,
+}
+
+/// Comment- and string-safe structural tokenizer preserving identifiers, decoded strings,
+/// and syntax punctuation (`{`, `}`, `(`, `)`, `[`, `]`, `<`, `>`, `,`, `;`, `:`, `=`, `|`, `&`, `#`, `@`, `.`, `::`).
+/// Used by `universe` extractors to parse Rust, TypeScript, Swift, and SQL declarations deterministically.
+pub fn lex_structural<'a>(src: &'a str, style: LangStyle) -> Vec<StructToken<'a>> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    let mut line = 1usize;
+    let mut out = Vec::with_capacity(n / 6);
+
+    while i < n {
+        let c = b[i];
+        if c == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Line comments
+        if style == LangStyle::Hash && c == b'#' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(style, LangStyle::CStyle | LangStyle::RustSwift)
+            && c == b'/'
+            && i + 1 < n
+            && b[i + 1] == b'/'
+        {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if style == LangStyle::SqlLean && c == b'-' && i + 1 < n && b[i + 1] == b'-' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if style == LangStyle::Tla && c == b'\\' && i + 1 < n && b[i + 1] == b'*' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comments
+        if matches!(style, LangStyle::CStyle | LangStyle::RustSwift | LangStyle::SqlLean)
+            && c == b'/'
+            && i + 1 < n
+            && b[i + 1] == b'*'
+        {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if b[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if style == LangStyle::RustSwift
+                    && b[i] == b'/'
+                    && i + 1 < n
+                    && b[i + 1] == b'*'
+                {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if style == LangStyle::SqlLean && c == b'/' && i + 1 < n && b[i + 1] == b'-' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if b[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if b[i] == b'/' && i + 1 < n && b[i + 1] == b'-' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'-' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if style == LangStyle::Tla && c == b'(' && i + 1 < n && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if b[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if b[i] == b'(' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b')' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Rust raw string literals: r"..." or r#"..."#
+        if style == LangStyle::RustSwift && c == b'r' {
+            let mut j = i + 1;
+            while j < n && b[j] == b'#' {
+                j += 1;
+            }
+            if j < n && b[j] == b'"' {
+                let hashes = j - (i + 1);
+                let start_line = line;
+                i = j + 1;
+                let content_start = i;
+                while i < n {
+                    if b[i] == b'\n' {
+                        line += 1;
+                    }
+                    if b[i] == b'"' {
+                        let mut h = 0;
+                        while h < hashes && i + 1 + h < n && b[i + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            out.push(StructToken {
+                                line: start_line,
+                                kind: StructTokKind::Str(Cow::Borrowed(&src[content_start..i])),
+                            });
+                            i = i + 1 + hashes;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // Quoted strings ("...", `...`, '...')
+        if c == b'"' || (style == LangStyle::CStyle && c == b'`') || c == b'\'' {
+            if c == b'\'' && style == LangStyle::RustSwift {
+                let is_char_lit = if i + 1 < n && b[i + 1] == b'\\' {
+                    true
+                } else {
+                    i + 2 < n && b[i + 2] == b'\''
+                };
+                if !is_char_lit {
+                    i += 1;
+                    while i < n && is_ident_cont(b[i]) {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            let q = c;
+            let start_line = line;
+            i += 1;
+            let content_start = i;
+            let mut has_escape = false;
+            let mut end_pos = i;
+            while i < n {
+                if b[i] == b'\n' {
+                    line += 1;
+                }
+                if style == LangStyle::SqlLean && q == b'\'' && b[i] == b'\'' && i + 1 < n && b[i + 1] == b'\'' {
+                    has_escape = true;
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\\' && i + 1 < n && style != LangStyle::SqlLean {
+                    has_escape = true;
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    end_pos = i;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+                end_pos = i;
+            }
+            let content = if !has_escape {
+                Cow::Borrowed(&src[content_start..end_pos])
+            } else {
+                let mut buf = String::with_capacity(end_pos - content_start);
+                let mut k = content_start;
+                while k < end_pos {
+                    if style == LangStyle::SqlLean && q == b'\'' && b[k] == b'\'' && k + 1 < end_pos && b[k + 1] == b'\'' {
+                        buf.push('\'');
+                        k += 2;
+                    } else if b[k] == b'\\' && k + 1 < end_pos && style != LangStyle::SqlLean {
+                        k += 1;
+                        buf.push(match b[k] {
+                            b'n' => '\n',
+                            b't' => '\t',
+                            b'r' => '\r',
+                            b'"' => '"',
+                            b'\'' => '\'',
+                            b'\\' => '\\',
+                            other => other as char,
+                        });
+                        k += 1;
+                    } else if b[k] < 0x80 {
+                        buf.push(b[k] as char);
+                        k += 1;
+                    } else {
+                        let ch = src[k..end_pos].chars().next().unwrap();
+                        buf.push(ch);
+                        k += ch.len_utf8();
+                    }
+                }
+                Cow::Owned(buf)
+            };
+            out.push(StructToken {
+                line: start_line,
+                kind: StructTokKind::Str(content),
+            });
+            continue;
+        }
+
+        // Identifiers
+        if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < n && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            out.push(StructToken {
+                line,
+                kind: StructTokKind::Ident(&src[start..i]),
+            });
+            continue;
+        }
+
+        if c == b':' && i + 1 < n && b[i + 1] == b':' {
+            out.push(StructToken {
+                line,
+                kind: StructTokKind::ColonColon,
+            });
+            i += 2;
+            continue;
+        }
+
+        if matches!(
+            c,
+            b'{' | b'}'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'<'
+                | b'>'
+                | b','
+                | b';'
+                | b':'
+                | b'='
+                | b'|'
+                | b'&'
+                | b'#'
+                | b'@'
+                | b'.'
+                | b'!'
+        ) {
+            out.push(StructToken {
+                line,
+                kind: StructTokKind::Punct(c),
+            });
+        }
+        i += 1;
+    }
+
     out
 }
 

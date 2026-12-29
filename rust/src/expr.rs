@@ -316,6 +316,7 @@ struct ExprParser {
     jsons: BTreeSet<String>,
     file_sets: BTreeSet<String>,
     images: BTreeSet<String>,
+    universes: BTreeSet<String>,
 }
 
 impl ExprParser {
@@ -531,6 +532,40 @@ impl ExprParser {
                             }
                             return Ok(Expr::Var(format!("pixel_rmse({first},{second})")));
                         }
+                        "universe_size"
+                        | "covered_count"
+                        | "gap_count"
+                        | "waived_count"
+                        | "covered_ratio" => {
+                            if !matches!(self.bump(), Tok::RParen) {
+                                return Err(format!("{name}() expects ')'"));
+                            }
+                            if !self.universes.contains(&first) {
+                                return Err(format!("unknown universe {first:?} in {name}()"));
+                            }
+                            return Ok(Expr::Var(format!("{name}({first})")));
+                        }
+                        "tier_count" | "tier_ratio" => {
+                            if !matches!(self.bump(), Tok::Comma) {
+                                return Err(format!("{name}(u, \"tier\") expects a tier name argument"));
+                            }
+                            let tier_str = match self.bump() {
+                                Tok::Str(t) => t,
+                                _ => return Err(format!("{name}(u, \"tier\") expects a quoted tier name")),
+                            };
+                            if !matches!(self.bump(), Tok::RParen) {
+                                return Err(format!("{name}() expects ')'"));
+                            }
+                            if !self.universes.contains(&first) {
+                                return Err(format!("unknown universe {first:?} in {name}()"));
+                            }
+                            if crate::complete::Tier::parse_required(&tier_str).is_none() {
+                                return Err(format!(
+                                    "unknown tier {tier_str:?} in {name}() (expected empirical, spec_code_bound, inductive_proved, trace_refined, or machine_proved)"
+                                ));
+                            }
+                            return Ok(Expr::Var(format!("{name}({first},\"{tier_str}\")")));
+                        }
                         _ => return Err(format!("unsupported call {name}()")),
                     }
                 }
@@ -563,6 +598,7 @@ pub fn parse_and_typecheck(
     jsons: &BTreeSet<String>,
     file_sets: &BTreeSet<String>,
     images: &BTreeSet<String>,
+    universes: &BTreeSet<String>,
 ) -> Result<(Expr, BTreeMap<String, Kind>), String> {
     if text.len() > MAX_EXPR_LEN {
         return Err("oversize expression".into());
@@ -574,6 +610,7 @@ pub fn parse_and_typecheck(
         jsons: jsons.clone(),
         file_sets: file_sets.clone(),
         images: images.clone(),
+        universes: universes.clone(),
     };
     let expr = parser.parse_if()?;
     if !matches!(parser.peek(), Tok::Eof) {
@@ -585,7 +622,7 @@ pub fn parse_and_typecheck(
         return Err("check expression must be boolean".into());
     }
     if vars.is_empty() {
-        return Err("check must reference at least one observed artifact field or count()".into());
+        return Err("check must reference at least one observed artifact field or probe".into());
     }
     Ok((expr, vars))
 }
@@ -598,6 +635,13 @@ fn is_numeric_probe(name: &str) -> bool {
         || name.starts_with("min_luma(")
         || name.starts_with("max_luma(")
         || name.starts_with("pixel_rmse(")
+        || name.starts_with("universe_size(")
+        || name.starts_with("covered_count(")
+        || name.starts_with("gap_count(")
+        || name.starts_with("waived_count(")
+        || name.starts_with("covered_ratio(")
+        || name.starts_with("tier_count(")
+        || name.starts_with("tier_ratio(")
 }
 
 fn record_var(name: &str, expected: Option<Kind>, vars: &mut BTreeMap<String, Kind>) -> Result<Option<Kind>, String> {

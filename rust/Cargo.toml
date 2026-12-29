@@ -1,8 +1,8 @@
 [package]
 name = "law"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
-description = "Native executable contract & agent-assurance verifier (Law v2)"
+description = "Native executable contract, completeness & agent-assurance verifier (Law v2.1)"
 
 [[bin]]
 name = "law"

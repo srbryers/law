@@ -1,5 +1,6 @@
 mod arm64;
 mod calls;
+mod complete;
 mod contract;
 mod expr;
 mod fast_smt;
@@ -13,6 +14,7 @@ mod png;
 mod policy;
 mod ratchet;
 mod sha256;
+mod universe;
 mod v1;
 
 use std::env;
@@ -380,6 +382,29 @@ fn main() {
                                 }
                             }
                             extra = format!(" · oracles {}", parts.join(", "));
+                        }
+                    }
+                    if let Some(comp) = obj.get("completeness").and_then(Json::as_obj) {
+                        if !comp.is_empty() {
+                            let mut cparts = Vec::new();
+                            for (k, v) in comp {
+                                if let Some(vo) = v.as_obj() {
+                                    let cov = match vo.get("covered_count") {
+                                        Some(Json::Num(n)) => *n as usize,
+                                        _ => 0,
+                                    };
+                                    let tot = match vo.get("universe_size") {
+                                        Some(Json::Num(n)) => *n as usize,
+                                        _ => 0,
+                                    };
+                                    let gaps = match vo.get("gap_count") {
+                                        Some(Json::Num(n)) => *n as usize,
+                                        _ => 0,
+                                    };
+                                    cparts.push(format!("{k}:{cov}/{tot} covered ({gaps} gaps)"));
+                                }
+                            }
+                            extra.push_str(&format!(" · completeness {}", cparts.join(", ")));
                         }
                     }
                     println!(

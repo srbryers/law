@@ -422,6 +422,40 @@ pub fn run(
         });
     }
 
+    // 4b. Auto-tighten `complete` max_gaps and max_waivers when live run strictly beats parent bounds
+    for (key, cspec) in &base_contract.completes {
+        let Some(res) = live.completeness_results.get(key) else {
+            unchanged.push(key.clone());
+            continue;
+        };
+        let tighten_gaps = res.gap_count < cspec.max_gaps;
+        let tighten_waivers = res.waived_count < cspec.max_waivers;
+        if !tighten_gaps && !tighten_waivers {
+            unchanged.push(key.clone());
+            continue;
+        }
+        body_lines.push(format!("complete {key} on {}", cspec.universe));
+        let mut old_parts = Vec::new();
+        let mut new_parts = Vec::new();
+        if tighten_waivers {
+            body_lines.push(format!("    max_waivers {}", res.waived_count));
+            old_parts.push(format!("max_waivers {}", cspec.max_waivers));
+            new_parts.push(format!("max_waivers {}", res.waived_count));
+        }
+        if tighten_gaps {
+            body_lines.push(format!("    max_gaps {}", res.gap_count));
+            old_parts.push(format!("max_gaps {}", cspec.max_gaps));
+            new_parts.push(format!("max_gaps {}", res.gap_count));
+        }
+        body_lines.push(String::new());
+        tightened.push(TightenedRule {
+            key: format!("complete:{key}"),
+            old_expr: old_parts.join(", "),
+            new_expr: new_parts.join(", "),
+            live_value: res.covered_ratio(),
+        });
+    }
+
     let mut content = format!("law {derived_name}\nabi contract\nextends {rel_base_str}\n\n");
     if body_lines.is_empty() {
         content.push_str("# All ratchets already at live bounds; no overrides emitted.\n");

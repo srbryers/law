@@ -12,12 +12,14 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::complete::{self, CompleteEvalResult, CompleteSpec, SpecTokens, Tier};
 use crate::expr::{self, Expr, Kind, Scalar, Val};
 use crate::fast_smt;
 use crate::json::{self, Json};
 use crate::lexer::{self, LangStyle, LexKind};
 use crate::png::RgbImage;
 use crate::sha256::sha256_hex;
+use crate::universe::{self, ExtractedUniverse, ExtractorKind};
 
 const MAX_CONTRACT_BYTES: usize = 65_536;
 const MAX_INHERITANCE_DEPTH: usize = 16;
@@ -101,6 +103,13 @@ pub struct CheckSpec {
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
+pub struct UniverseSpec {
+    pub kind: ExtractorKind,
+    pub sources: Vec<String>,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
 pub struct Contract {
     pub name: String,
     pub own_digest: String,
@@ -110,6 +119,8 @@ pub struct Contract {
     pub files: crate::json::SmallMap<String, ArtifactSpec>,
     pub images: crate::json::SmallMap<String, ArtifactSpec>,
     pub oracles: crate::json::SmallMap<String, OracleSpec>,
+    pub universes: crate::json::SmallMap<String, UniverseSpec>,
+    pub completes: crate::json::SmallMap<String, CompleteSpec>,
     pub forbids: crate::json::SmallMap<String, ForbidSpec>,
     pub checks: crate::json::SmallMap<String, CheckSpec>,
     pub rejects: BTreeMap<String, BTreeMap<String, Scalar>>,
@@ -295,6 +306,8 @@ impl Contract {
         let mut files: crate::json::SmallMap<String, ArtifactSpec> = crate::json::SmallMap::new();
         let mut images: crate::json::SmallMap<String, ArtifactSpec> = crate::json::SmallMap::new();
         let mut oracles: crate::json::SmallMap<String, OracleSpec> = crate::json::SmallMap::new();
+        let mut universes: crate::json::SmallMap<String, UniverseSpec> = crate::json::SmallMap::new();
+        let mut completes: crate::json::SmallMap<String, CompleteSpec> = crate::json::SmallMap::new();
         let mut forbids: crate::json::SmallMap<String, ForbidSpec> = crate::json::SmallMap::new();
         let mut checks: crate::json::SmallMap<String, CheckSpec> = crate::json::SmallMap::new();
         let mut rejects: BTreeMap<String, BTreeMap<String, Scalar>> = BTreeMap::new();
@@ -302,6 +315,7 @@ impl Contract {
         let mut raw_checks: Vec<(usize, String, String, String)> = Vec::new();
         let mut raw_rejects: Vec<(usize, String, String)> = Vec::new();
         let mut saw_decl = false;
+        let mut active_complete: Option<PendingComplete> = None;
 
         for (idx, raw_line) in source.lines().enumerate() {
             let lineno = idx + 1;
@@ -310,6 +324,16 @@ impl Contract {
                 continue;
             }
             let step = (|| -> Result<(), String> {
+                if active_complete.is_some() && is_complete_clause_line(&s) {
+                    apply_complete_clause(active_complete.as_mut().unwrap(), &s)?;
+                    return Ok(());
+                }
+                if let Some(pending) = active_complete.take() {
+                    let pline = pending.lineno;
+                    finalize_complete(pending, &parent, &mut completes)
+                        .map_err(|e| format!("(complete at line {pline}) {e}"))?;
+                }
+
                 if name.is_none() {
                     let rest = s
                         .strip_prefix("law ")
@@ -359,6 +383,8 @@ impl Contract {
                     files = p.files.clone();
                     images = p.images.clone();
                     oracles = p.oracles.clone();
+                    universes = p.universes.clone();
+                    completes = p.completes.clone();
                     forbids = p.forbids.clone();
                     checks = p.checks.clone();
                     rejects = p.rejects.clone();
@@ -562,6 +588,84 @@ impl Contract {
                     return Ok(());
                 }
 
+                if let Some(rest) = s.strip_prefix("universe ") {
+                    let (lhs, rhs) = rest.split_once('=').ok_or_else(|| {
+                        "expected `universe <name> = extract <kind> from <sources>`".to_string()
+                    })?;
+                    let key = lhs.trim();
+                    if !is_valid_name(key) {
+                        return Err(format!("invalid universe name {key:?}"));
+                    }
+                    let after_extract = rhs
+                        .trim()
+                        .strip_prefix("extract ")
+                        .ok_or_else(|| {
+                            "universe requires `extract <kind> from <sources>`".to_string()
+                        })?;
+                    let (kind_raw, from_raw) = after_extract
+                        .split_once(" from ")
+                        .ok_or_else(|| {
+                            "universe requires `extract <kind> from <sources>`".to_string()
+                        })?;
+                    let kind = ExtractorKind::parse(kind_raw.trim()).ok_or_else(|| {
+                        format!(
+                            "unknown universe extractor {:?} (expected files, rust_state_machines, ts_state_machines, swift_state_machines, or sql_status_machines)",
+                            kind_raw.trim()
+                        )
+                    })?;
+                    let src_names: Vec<String> = from_raw
+                        .split('|')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(String::from)
+                        .collect();
+                    if src_names.is_empty() {
+                        return Err("universe requires at least one source set after 'from'".into());
+                    }
+                    for sn in &src_names {
+                        if !is_valid_name(sn) {
+                            return Err(format!("invalid source set name {sn:?} in universe {key}"));
+                        }
+                    }
+                    if let Some(p) = &parent {
+                        if let Some(pu) = p.universes.get(key) {
+                            if pu.kind != kind {
+                                return Err(format!(
+                                    "child cannot change extractor kind of inherited universe {key} ({} -> {})",
+                                    pu.kind.as_str(),
+                                    kind.as_str()
+                                ));
+                            }
+                            if !is_subset(&pu.sources, &src_names) {
+                                return Err(format!(
+                                    "child cannot drop inherited source sets {:?} on universe {key}",
+                                    missing_items(&pu.sources, &src_names)
+                                ));
+                            }
+                        }
+                    }
+                    universes.insert(
+                        key.to_string(),
+                        UniverseSpec {
+                            kind,
+                            sources: src_names,
+                        },
+                    );
+                    return Ok(());
+                }
+
+                if let Some(rest) = s.strip_prefix("complete ") {
+                    let (head, inline_tail) = split_complete_header(rest)?;
+                    let (key, uni) = head;
+                    let base_override = completes.get(&key).cloned();
+                    let mut pending = PendingComplete::new(lineno, key, uni, base_override)?;
+                    if !inline_tail.is_empty() {
+                        apply_complete_clause(&mut pending, inline_tail)?;
+                    }
+                    active_complete = Some(pending);
+                    return Ok(());
+                }
+
                 if let Some(rest) = s.strip_prefix("forbid ") {
                     let (mode_str, after_mode) = rest
                         .split_once(char::is_whitespace)
@@ -642,6 +746,12 @@ impl Contract {
             }
         }
 
+        if let Some(pending) = active_complete.take() {
+            let ln = pending.lineno;
+            finalize_complete(pending, &parent, &mut completes)
+                .map_err(|e| format!("line {ln}: {e}"))?;
+        }
+
         let name = name.ok_or_else(|| "missing `law <Name>` header".to_string())?;
         if !saw_abi {
             return Err("missing `abi contract` header".into());
@@ -689,14 +799,83 @@ impl Contract {
                 return Err(format!("forbid {k}: unknown source set {:?}", spec.target));
             }
         }
+        for (k, uspec) in &universes {
+            for sn in &uspec.sources {
+                if !sources.contains_key(sn) {
+                    return Err(format!("universe {k}: unknown source set {sn:?}"));
+                }
+            }
+        }
+        let mut universe_to_complete: BTreeMap<String, String> = BTreeMap::new();
+        for (k, cspec) in &completes {
+            if !universes.contains_key(&cspec.universe) {
+                return Err(format!("complete {k}: unknown universe {:?}", cspec.universe));
+            }
+            if !jsons.contains_key(&cspec.registry) {
+                return Err(format!(
+                    "complete {k}: unknown json registry {:?}",
+                    cspec.registry
+                ));
+            }
+            if let Some(sp) = &cspec.specs {
+                if !sources.contains_key(sp) {
+                    return Err(format!("complete {k}: unknown specs source set {sp:?}"));
+                }
+            }
+            if let Some(rc) = &cspec.receipt {
+                if !jsons.contains_key(rc) {
+                    return Err(format!("complete {k}: unknown receipt json {rc:?}"));
+                }
+            }
+            if let Some(bl) = &cspec.baseline {
+                if !jsons.contains_key(bl) {
+                    return Err(format!("complete {k}: unknown baseline json {bl:?}"));
+                }
+            }
+            if cspec.min_tier >= Tier::SpecCodeBound && cspec.specs.is_none() {
+                return Err(format!(
+                    "complete {k}: min_tier {} requires `specs <sources_name>`",
+                    cspec.min_tier.as_str()
+                ));
+            }
+            if cspec.min_tier >= Tier::InductiveProved && cspec.receipt.is_none() {
+                return Err(format!(
+                    "complete {k}: min_tier {} requires `receipt <json_name>`",
+                    cspec.min_tier.as_str()
+                ));
+            }
+            if let Some(prev) = universe_to_complete.insert(cspec.universe.clone(), k.clone()) {
+                return Err(format!(
+                    "duplicate complete rules {prev:?} and {k:?} targeting the same universe {:?}",
+                    cspec.universe
+                ));
+            }
+        }
 
         let json_names = crate::json::bset(jsons.keys().cloned());
         let count_names = crate::json::bset(sources.keys().chain(files.keys()).cloned());
         let image_names = crate::json::bset(images.keys().cloned());
+        let universe_names = crate::json::bset(universes.keys().cloned());
 
         for (lineno, kind, key, rhs) in raw_checks {
-            let (expr, vars) = expr::parse_and_typecheck(&rhs, &json_names, &count_names, &image_names)
-                .map_err(|e| format!("line {lineno}: {e}"))?;
+            let (expr, vars) = expr::parse_and_typecheck(
+                &rhs,
+                &json_names,
+                &count_names,
+                &image_names,
+                &universe_names,
+            )
+            .map_err(|e| format!("line {lineno}: {e}"))?;
+            // Ensure completeness partition probes target a universe that has a `complete` rule
+            for var in vars.keys() {
+                if let Some(u_name) = complete_probe_universe(var) {
+                    if !universe_to_complete.contains_key(u_name) {
+                        return Err(format!(
+                            "line {lineno}: probe {var} requires a `complete <name> on {u_name}` declaration"
+                        ));
+                    }
+                }
+            }
             checks.insert(
                 key,
                 CheckSpec {
@@ -739,8 +918,11 @@ impl Contract {
             rejects.insert(key, muts);
         }
 
-        if checks.is_empty() && forbids.is_empty() && oracles.is_empty() {
-            return Err("contract must declare at least one forbid, measure, ratchet, or oracle".into());
+        if checks.is_empty() && forbids.is_empty() && oracles.is_empty() && completes.is_empty() {
+            return Err(
+                "contract must declare at least one forbid, measure, ratchet, oracle, or complete"
+                    .into(),
+            );
         }
 
         let missing_rejects: Vec<&String> = checks
@@ -763,6 +945,8 @@ impl Contract {
             files,
             images,
             oracles,
+            universes,
+            completes,
             forbids,
             checks,
             rejects,
@@ -798,6 +982,12 @@ impl Contract {
                 }
             }
             obligations.push(format!("forbid_self_test {key}"));
+        }
+
+        // 1b. Automatic static anti-vacuity self-tests for every `complete` rule (Axiom A4)
+        for (key, cspec) in &self.completes {
+            complete::run_static_self_test(key, cspec)?;
+            obligations.push(format!("complete_self_test {key}"));
         }
 
         // 2. Collect Z3 jobs only when the exact-rational fast prover cannot certify them
@@ -859,6 +1049,34 @@ impl Contract {
                     return Err(format!("{tag}: weakened forbid {fkey:?}"));
                 }
                 obligations.push(format!("preserve_forbid {fkey} ({tag})"));
+            }
+            for (ukey, pu) in &prev.universes {
+                let cu = self
+                    .universes
+                    .get(ukey)
+                    .ok_or_else(|| format!("{tag}: dropped universe {ukey:?}"))?;
+                if cu.kind != pu.kind {
+                    return Err(format!(
+                        "{tag}: changed extractor kind of universe {ukey:?} ({} -> {})",
+                        pu.kind.as_str(),
+                        cu.kind.as_str()
+                    ));
+                }
+                if !is_subset(&pu.sources, &cu.sources) {
+                    return Err(format!(
+                        "{tag}: narrowed universe {ukey:?} (dropped {:?})",
+                        missing_items(&pu.sources, &cu.sources)
+                    ));
+                }
+                obligations.push(format!("preserve_universe {ukey} ({tag})"));
+            }
+            for (ckey, pc) in &prev.completes {
+                let cc = self
+                    .completes
+                    .get(ckey)
+                    .ok_or_else(|| format!("{tag}: dropped complete {ckey:?}"))?;
+                complete::check_complete_monotonicity(ckey, pc, cc, &tag)?;
+                obligations.push(format!("monotonic_complete {ckey} ({tag})"));
             }
             for (akey, pspec) in &prev.jsons {
                 let cspec = self
@@ -998,6 +1216,17 @@ impl Contract {
         root: &Path,
         artifacts: Option<&Path>,
     ) -> Result<LiveReport, String> {
+        self.evaluate_workspace_with_baseline(root, artifacts, None)
+    }
+
+    pub fn evaluate_workspace_with_baseline(
+        &self,
+        root: &Path,
+        artifacts: Option<&Path>,
+        baseline_contract: Option<&Contract>,
+    ) -> Result<LiveReport, String> {
+        let canon_root = fs::canonicalize(root)
+            .map_err(|e| format!("cannot resolve --root {}: {e}", root.display()))?;
         let mut obligations = Vec::new();
         let mut source_files: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         let mut source_bytes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
@@ -1255,6 +1484,147 @@ impl Contract {
             obligations.push(format!("forbid {key}"));
         }
 
+        // 3b. Extract deterministic closed-world universes & evaluate `complete` rules (Law v2.1)
+        let mut extracted_universes: BTreeMap<String, ExtractedUniverse> = BTreeMap::new();
+        for (uname, uspec) in &self.universes {
+            let mut merged_files = BTreeSet::new();
+            for sn in &uspec.sources {
+                if let Some(list) = source_files.get(sn) {
+                    for p in list {
+                        merged_files.insert(p.clone());
+                    }
+                }
+            }
+            let file_list: Vec<PathBuf> = merged_files.into_iter().collect();
+            let extracted = universe::extract_universe(
+                uname,
+                uspec.kind,
+                &file_list,
+                &source_bytes,
+                &canon_root,
+            )?;
+            let mut u_meta = BTreeMap::new();
+            u_meta.insert("extractor".into(), Json::Str(uspec.kind.as_str().into()));
+            u_meta.insert("count".into(), Json::Num(extracted.entities.len() as f64));
+            u_meta.insert("sha256".into(), Json::Str(extracted.digest.clone()));
+            artifact_digests.insert(format!("universe:{uname}"), Json::Obj(u_meta));
+            extracted_universes.insert(uname.clone(), extracted);
+        }
+
+        // If `--against <base.law>` was supplied and has `complete` rules referencing different
+        // registry/receipt artifacts, evaluate its entity tiers once for live per-entity no-downgrade
+        let baseline_live_tiers: BTreeMap<String, BTreeMap<String, Tier>> =
+            if let Some(bc) = baseline_contract {
+                if !bc.completes.is_empty() {
+                    if let Ok(b_live) = bc.evaluate_workspace_with_baseline(root, artifacts, None) {
+                        let mut map = BTreeMap::new();
+                        for (cname, cres) in &b_live.completeness_results {
+                            let mut tmap = BTreeMap::new();
+                            for (cid, tstr) in &cres.entity_tiers {
+                                if let Some(t) = Tier::parse_any(tstr) {
+                                    tmap.insert(cid.clone(), t);
+                                }
+                            }
+                            map.insert(cname.clone(), tmap);
+                        }
+                        map
+                    } else {
+                        BTreeMap::new()
+                    }
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                BTreeMap::new()
+            };
+
+        let mut spec_token_cache: BTreeMap<String, BTreeMap<String, SpecTokens>> = BTreeMap::new();
+        let mut completeness_json: BTreeMap<String, Json> = BTreeMap::new();
+        let mut completeness_results: BTreeMap<String, CompleteEvalResult> = BTreeMap::new();
+        let mut universe_complete_results: BTreeMap<String, CompleteEvalResult> = BTreeMap::new();
+
+        for (cname, cspec) in &self.completes {
+            let uni = extracted_universes
+                .get(&cspec.universe)
+                .ok_or_else(|| format!("complete {cname}: missing universe {:?}", cspec.universe))?;
+            let reg_doc = json_docs
+                .get(&cspec.registry)
+                .ok_or_else(|| format!("complete {cname}: missing json {:?}", cspec.registry))?;
+            let parsed_reg = complete::parse_registry(reg_doc, &canon_root, uni.kind)?;
+
+            if let Some(sp_name) = &cspec.specs {
+                if !spec_token_cache.contains_key(sp_name) {
+                    let sp_files = &source_files[sp_name];
+                    let idx =
+                        complete::build_spec_token_index(sp_files, &source_bytes, &canon_root)?;
+                    spec_token_cache.insert(sp_name.clone(), idx);
+                }
+            }
+            let spec_tokens_ref = cspec
+                .specs
+                .as_ref()
+                .and_then(|sp| spec_token_cache.get(sp));
+
+            let parsed_receipts = match &cspec.receipt {
+                Some(rc_name) => {
+                    let rc_doc = json_docs
+                        .get(rc_name)
+                        .ok_or_else(|| format!("complete {cname}: missing receipt {rc_name:?}"))?;
+                    Some(complete::parse_solver_receipt(rc_doc, &canon_root)?)
+                }
+                None => None,
+            };
+
+            let mut merged_baseline: Option<BTreeMap<String, Tier>> = None;
+            if let Some(bl_name) = &cspec.baseline {
+                let bl_doc = json_docs
+                    .get(bl_name)
+                    .ok_or_else(|| format!("complete {cname}: missing baseline {bl_name:?}"))?;
+                merged_baseline = Some(complete::parse_baseline_tiers(bl_doc, cname)?);
+            }
+            if let Some(against_tiers) = baseline_live_tiers.get(cname) {
+                let entry = merged_baseline.get_or_insert_with(BTreeMap::new);
+                for (cid, &t) in against_tiers {
+                    entry
+                        .entry(cid.clone())
+                        .and_modify(|prev| {
+                            if t > *prev {
+                                *prev = t;
+                            }
+                        })
+                        .or_insert(t);
+                }
+            }
+
+            let eval_res = complete::evaluate_complete(
+                cname,
+                cspec,
+                uni,
+                &parsed_reg,
+                spec_tokens_ref,
+                parsed_receipts.as_ref(),
+                merged_baseline.as_ref(),
+            )?;
+            obligations.push(format!("complete {cname}"));
+
+            // Live-drop anti-vacuity falsification (Axiom A4)
+            complete::run_live_drop_falsification(
+                cname,
+                cspec,
+                uni,
+                &parsed_reg,
+                spec_tokens_ref,
+                parsed_receipts.as_ref(),
+                merged_baseline.as_ref(),
+                &eval_res,
+            )?;
+            obligations.push(format!("complete_reject_live {cname}"));
+
+            completeness_json.insert(cname.clone(), eval_res.to_json());
+            universe_complete_results.insert(cspec.universe.clone(), eval_res.clone());
+            completeness_results.insert(cname.clone(), eval_res);
+        }
+
         // 4. Evaluate measures & ratchets + live reject anti-vacuity mutations
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (k, v) in &source_files {
@@ -1264,7 +1634,7 @@ impl Contract {
             counts.insert(k.clone(), v.len());
         }
 
-        // Precompute image probe values referenced across checks
+        // Precompute image and completeness probe values referenced across checks
         let mut probe_vals: BTreeMap<String, f64> = BTreeMap::new();
         for spec in self.checks.values() {
             for var in spec.vars.keys() {
@@ -1272,6 +1642,12 @@ impl Contract {
                     continue;
                 }
                 if let Some(v) = compute_image_probe(var, &loaded_images)? {
+                    probe_vals.insert(var.clone(), v);
+                } else if let Some(v) = compute_completeness_probe(
+                    var,
+                    &extracted_universes,
+                    &universe_complete_results,
+                )? {
                     probe_vals.insert(var.clone(), v);
                 }
             }
@@ -1427,6 +1803,8 @@ impl Contract {
             artifacts: artifact_digests,
             measurements,
             oracles: oracle_summary,
+            completeness: completeness_json,
+            completeness_results,
         })
     }
 }
@@ -1436,6 +1814,368 @@ pub struct LiveReport {
     pub artifacts: BTreeMap<String, Json>,
     pub measurements: BTreeMap<String, Json>,
     pub oracles: BTreeMap<String, Json>,
+    pub completeness: BTreeMap<String, Json>,
+    pub completeness_results: BTreeMap<String, CompleteEvalResult>,
+}
+
+struct PendingComplete {
+    lineno: usize,
+    name: String,
+    universe: String,
+    registry: Option<String>,
+    specs: Option<String>,
+    receipt: Option<String>,
+    baseline: Option<String>,
+    min_tier: Option<Tier>,
+    min_variant_coverage: Option<(f64, String)>,
+    max_fan_in: Option<usize>,
+    max_waivers: Option<usize>,
+    max_gaps: Option<usize>,
+    min_trace_rows: Option<usize>,
+}
+
+impl PendingComplete {
+    fn new(
+        lineno: usize,
+        name: String,
+        universe: String,
+        inherited: Option<CompleteSpec>,
+    ) -> Result<Self, String> {
+        if let Some(prev) = inherited {
+            if prev.universe != universe {
+                return Err(format!(
+                    "child cannot change universe of inherited complete {name} ({:?} -> {:?})",
+                    prev.universe, universe
+                ));
+            }
+            Ok(Self {
+                lineno,
+                name,
+                universe,
+                registry: Some(prev.registry),
+                specs: prev.specs,
+                receipt: prev.receipt,
+                baseline: prev.baseline,
+                min_tier: Some(prev.min_tier),
+                min_variant_coverage: prev.min_variant_coverage,
+                max_fan_in: prev.max_fan_in,
+                max_waivers: Some(prev.max_waivers),
+                max_gaps: Some(prev.max_gaps),
+                min_trace_rows: Some(prev.min_trace_rows),
+            })
+        } else {
+            Ok(Self {
+                lineno,
+                name,
+                universe,
+                registry: None,
+                specs: None,
+                receipt: None,
+                baseline: None,
+                min_tier: None,
+                min_variant_coverage: None,
+                max_fan_in: None,
+                max_waivers: None,
+                max_gaps: None,
+                min_trace_rows: None,
+            })
+        }
+    }
+}
+
+fn split_complete_header(rest: &str) -> Result<((String, String), &str), String> {
+    let trimmed = rest.trim();
+    let (key, after_key) = trimmed
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| "expected `complete <name> on <universe>`".to_string())?;
+    let key = key.trim();
+    if !is_valid_name(key) {
+        return Err(format!("invalid complete name {key:?}"));
+    }
+    let after_on = after_key
+        .trim_start()
+        .strip_prefix("on ")
+        .ok_or_else(|| "expected `complete <name> on <universe>`".to_string())?
+        .trim_start();
+    let (uni, tail) = match after_on.split_once(char::is_whitespace) {
+        Some((u, t)) => (u.trim(), t.trim()),
+        None => (after_on.trim(), ""),
+    };
+    if !is_valid_name(uni) {
+        return Err(format!("invalid universe name {uni:?} in complete {key}"));
+    }
+    Ok(((key.to_string(), uni.to_string()), tail))
+}
+
+fn is_complete_clause_line(s: &str) -> bool {
+    s.starts_with("using ")
+        || s.starts_with("specs ")
+        || s.starts_with("receipt ")
+        || s.starts_with("baseline ")
+        || s.starts_with("min_tier ")
+        || s.starts_with("require_variant_coverage")
+        || s.starts_with("max_fan_in ")
+        || s.starts_with("max_waivers ")
+        || s.starts_with("max_gaps ")
+        || s.starts_with("min_trace_rows ")
+}
+
+fn apply_complete_clause(p: &mut PendingComplete, raw: &str) -> Result<(), String> {
+    let toks: Vec<&str> = raw.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i] {
+            "using" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected json name after `using`".to_string())?;
+                if !is_valid_name(v) {
+                    return Err(format!("invalid registry name {v:?}"));
+                }
+                p.registry = Some((*v).to_string());
+                i += 2;
+            }
+            "specs" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected sources name after `specs`".to_string())?;
+                if !is_valid_name(v) {
+                    return Err(format!("invalid specs source name {v:?}"));
+                }
+                p.specs = Some((*v).to_string());
+                i += 2;
+            }
+            "receipt" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected json name after `receipt`".to_string())?;
+                if !is_valid_name(v) {
+                    return Err(format!("invalid receipt name {v:?}"));
+                }
+                p.receipt = Some((*v).to_string());
+                i += 2;
+            }
+            "baseline" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected json name after `baseline`".to_string())?;
+                if !is_valid_name(v) {
+                    return Err(format!("invalid baseline name {v:?}"));
+                }
+                p.baseline = Some((*v).to_string());
+                i += 2;
+            }
+            "min_tier" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected tier name after `min_tier`".to_string())?;
+                let tier = Tier::parse_required(v).ok_or_else(|| {
+                    format!(
+                        "unknown min_tier {v:?} (expected empirical, spec_code_bound, inductive_proved, trace_refined, or machine_proved)"
+                    )
+                })?;
+                p.min_tier = Some(tier);
+                i += 2;
+            }
+            "require_variant_coverage" => {
+                let op = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected `>= <ratio>` after `require_variant_coverage`".to_string())?;
+                let (val_raw, step) = if *op == ">=" {
+                    let v = toks
+                        .get(i + 2)
+                        .ok_or_else(|| "expected number after `require_variant_coverage >=`".to_string())?;
+                    (*v, 3)
+                } else if let Some(rest) = op.strip_prefix(">=") {
+                    if rest.is_empty() {
+                        return Err("expected number after `require_variant_coverage >=`".into());
+                    }
+                    (rest, 2)
+                } else {
+                    return Err(format!(
+                        "require_variant_coverage expects `>= <ratio>`, got {op:?}"
+                    ));
+                };
+                let scalar = expr::parse_scalar_literal(val_raw)?;
+                match scalar {
+                    Scalar::Num(v, raw_num) if (0.0..=1.0).contains(&v) => {
+                        p.min_variant_coverage = Some((v, raw_num));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "require_variant_coverage must be a number in [0.0, 1.0], got {val_raw:?}"
+                        ));
+                    }
+                }
+                i += step;
+            }
+            "max_fan_in" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected positive integer after `max_fan_in`".to_string())?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("max_fan_in expects positive integer, got {v:?}"))?;
+                if n == 0 {
+                    return Err("max_fan_in must be >= 1".into());
+                }
+                p.max_fan_in = Some(n);
+                i += 2;
+            }
+            "max_waivers" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected integer after `max_waivers`".to_string())?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("max_waivers expects non-negative integer, got {v:?}"))?;
+                p.max_waivers = Some(n);
+                i += 2;
+            }
+            "max_gaps" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected integer after `max_gaps`".to_string())?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("max_gaps expects non-negative integer, got {v:?}"))?;
+                p.max_gaps = Some(n);
+                i += 2;
+            }
+            "min_trace_rows" => {
+                let v = toks
+                    .get(i + 1)
+                    .ok_or_else(|| "expected positive integer after `min_trace_rows`".to_string())?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("min_trace_rows expects positive integer, got {v:?}"))?;
+                if n == 0 {
+                    return Err("min_trace_rows must be >= 1".into());
+                }
+                p.min_trace_rows = Some(n);
+                i += 2;
+            }
+            other => {
+                return Err(format!("unexpected complete clause {other:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finalize_complete(
+    p: PendingComplete,
+    parent: &Option<Box<Contract>>,
+    completes: &mut crate::json::SmallMap<String, CompleteSpec>,
+) -> Result<(), String> {
+    let registry = p
+        .registry
+        .ok_or_else(|| format!("complete {} requires `using <registry_json>`", p.name))?;
+    let default_tier = if p.receipt.is_some() {
+        Tier::InductiveProved
+    } else if p.specs.is_some() {
+        Tier::SpecCodeBound
+    } else {
+        Tier::Empirical
+    };
+    let spec = CompleteSpec {
+        universe: p.universe,
+        registry,
+        specs: p.specs,
+        receipt: p.receipt,
+        baseline: p.baseline,
+        min_tier: p.min_tier.unwrap_or(default_tier),
+        min_variant_coverage: p.min_variant_coverage,
+        max_fan_in: p.max_fan_in,
+        max_waivers: p.max_waivers.unwrap_or(0),
+        max_gaps: p.max_gaps.unwrap_or(0),
+        min_trace_rows: p.min_trace_rows.unwrap_or(1),
+    };
+    if let Some(par) = parent {
+        if let Some(prev) = par.completes.get(&p.name) {
+            complete::check_complete_monotonicity(&p.name, prev, &spec, &format!("extends:{}", par.name))?;
+        }
+    }
+    completes.insert(p.name, spec);
+    Ok(())
+}
+
+fn complete_probe_universe(var: &str) -> Option<&str> {
+    let open = var.find('(')?;
+    if !var.ends_with(')') {
+        return None;
+    }
+    let fn_name = &var[..open];
+    let inner = &var[open + 1..var.len() - 1];
+    match fn_name {
+        "covered_count" | "gap_count" | "waived_count" | "covered_ratio" => Some(inner),
+        "tier_count" | "tier_ratio" => inner.split_once(',').map(|(u, _)| u),
+        _ => None,
+    }
+}
+
+fn compute_completeness_probe(
+    var: &str,
+    universes: &BTreeMap<String, ExtractedUniverse>,
+    complete_by_universe: &BTreeMap<String, CompleteEvalResult>,
+) -> Result<Option<f64>, String> {
+    let Some(open) = var.find('(') else {
+        return Ok(None);
+    };
+    if !var.ends_with(')') {
+        return Ok(None);
+    }
+    let fn_name = &var[..open];
+    let inner = &var[open + 1..var.len() - 1];
+    match fn_name {
+        "universe_size" => {
+            let u = universes
+                .get(inner)
+                .ok_or_else(|| format!("missing extracted universe {inner:?}"))?;
+            Ok(Some(u.entities.len() as f64))
+        }
+        "covered_count" => {
+            let r = complete_by_universe
+                .get(inner)
+                .ok_or_else(|| format!("missing complete evaluation for universe {inner:?}"))?;
+            Ok(Some(r.covered_count as f64))
+        }
+        "gap_count" => {
+            let r = complete_by_universe
+                .get(inner)
+                .ok_or_else(|| format!("missing complete evaluation for universe {inner:?}"))?;
+            Ok(Some(r.gap_count as f64))
+        }
+        "waived_count" => {
+            let r = complete_by_universe
+                .get(inner)
+                .ok_or_else(|| format!("missing complete evaluation for universe {inner:?}"))?;
+            Ok(Some(r.waived_count as f64))
+        }
+        "covered_ratio" => {
+            let r = complete_by_universe
+                .get(inner)
+                .ok_or_else(|| format!("missing complete evaluation for universe {inner:?}"))?;
+            Ok(Some(r.covered_ratio()))
+        }
+        "tier_count" | "tier_ratio" => {
+            let (u_name, raw_tier) = inner
+                .split_once(',')
+                .ok_or_else(|| format!("invalid tier probe {var}"))?;
+            let tier_str = raw_tier.trim().trim_matches('"');
+            let tier = Tier::parse_required(tier_str)
+                .ok_or_else(|| format!("unknown tier {tier_str:?} in {var}"))?;
+            let r = complete_by_universe
+                .get(u_name)
+                .ok_or_else(|| format!("missing complete evaluation for universe {u_name:?}"))?;
+            if fn_name == "tier_count" {
+                Ok(Some(r.tier_count(tier) as f64))
+            } else {
+                Ok(Some(r.tier_ratio(tier)))
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 fn split_reject_items(raw: &str) -> Result<Vec<String>, String> {
@@ -2048,6 +2788,27 @@ pub fn format_brief(
         out.push('\n');
     }
 
+    if !contract.completes.is_empty() {
+        out.push_str("COMPLETENESS OBLIGATIONS (closed-world partition U = M ⊔ W ⊔ G):\n");
+        for (k, c) in &contract.completes {
+            let mut reqs = vec![
+                format!("on {}", c.universe),
+                format!("using {}", c.registry),
+                format!("min_tier {}", c.min_tier.as_str()),
+                format!("max_waivers {}", c.max_waivers),
+                format!("max_gaps {}", c.max_gaps),
+            ];
+            if let Some(fi) = c.max_fan_in {
+                reqs.push(format!("max_fan_in {fi}"));
+            }
+            if let Some((_, raw)) = &c.min_variant_coverage {
+                reqs.push(format!("require_variant_coverage >= {raw}"));
+            }
+            out.push_str(&format!("  - {k} ({})\n", reqs.join("; ")));
+        }
+        out.push('\n');
+    }
+
     let mut fresh_lines = Vec::new();
     for (k, j) in &contract.jsons {
         if !j.fresh_after.is_empty() {
@@ -2170,11 +2931,14 @@ pub fn verify(
     }
 
     if let Some(r) = root {
-        let live = contract.evaluate_workspace(r, artifacts)?;
+        let live = contract.evaluate_workspace_with_baseline(r, artifacts, baseline.as_ref())?;
         obligations.extend(live.obligations);
         out.insert("artifacts".into(), Json::Obj(live.artifacts));
         out.insert("measurements".into(), Json::Obj(live.measurements));
         out.insert("oracles".into(), Json::Obj(live.oracles));
+        if !live.completeness.is_empty() {
+            out.insert("completeness".into(), Json::Obj(live.completeness));
+        }
         out.insert("implementation".into(), Json::Str("verified".into()));
     } else {
         out.insert("implementation".into(), Json::Str("unmeasured".into()));
