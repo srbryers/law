@@ -17,6 +17,7 @@
 | Deleting or tampering with contracts in git | `universal-laws-gate.mjs --strict --diff-base <ref>` auto-verifies `abi contract` files with `--against <ref>` and blocks deletion |
 | Fake or vacuous checks | Every `measure` and `ratchet` requires a `reject` mutation proved statically in Z3 and live on real receipts/probes |
 | Single-family or failed blind reviews | `oracle` verifies distinct `ok` model families (`min_families`), freshness, and optional `max_spotted` |
+| Comment-only specs, umbrella dumps, or missing formal coverage | `universe` extracts closed-world entities in pure Rust; `complete` proves `U = M ⊔ W ⊔ G` with comment-stripped executable token & variant coverage, `max_fan_in`, solver receipts, per-entity no-downgrade, and automatic static + live anti-vacuity falsifications |
 
 ## Grammar
 
@@ -37,6 +38,24 @@ ratchet <name> = <bool_expr>
 reject  <name>: <field_or_probe> = <literal> [, <field2> = <literal2> ...]
 
 oracle  <name> = "<path>" [fresh_after <dep>[, ...]] [min_families <N>] [max_spotted <M>]
+
+universe <name> = extract (files|rust_state_machines|ts_state_machines|swift_state_machines|sql_status_machines) from <sources> [| <sources2> ...]
+
+complete <name> on <universe>
+    using <registry_json>
+    [specs <specs_sources>]
+    [receipt <solver_receipt_json>]
+    [baseline <prev_law_json>]
+    [min_tier (empirical|spec_code_bound|inductive_proved|trace_refined|machine_proved)]
+    [require_variant_coverage >= <0.0..1.0>]
+    [max_fan_in <N>]
+    [max_waivers <N>]
+    [max_gaps <N>]
+    [min_trace_rows <N>]
+
+# Completeness numeric probes usable in measure/ratchet/reject:
+#   universe_size(u), covered_count(u), gap_count(u), waived_count(u),
+#   covered_ratio(u), tier_count(u, "<tier>"), tier_ratio(u, "<tier>")
 ```
 
 ## Build & Run

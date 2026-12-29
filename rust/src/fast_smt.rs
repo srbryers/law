@@ -552,9 +552,10 @@ mod tests {
         let jsons = BTreeSet::from(["r".to_string()]);
         let files = BTreeSet::new();
         let imgs = BTreeSet::new();
-        let (p, pv) = crate::expr::parse_and_typecheck("r.x <= 2.5", &jsons, &files, &imgs).unwrap();
-        let (c_tight, cv) = crate::expr::parse_and_typecheck("r.x <= 1.65", &jsons, &files, &imgs).unwrap();
-        let (c_loose, _) = crate::expr::parse_and_typecheck("r.x <= 3.0", &jsons, &files, &imgs).unwrap();
+        let unis = BTreeSet::new();
+        let (p, pv) = crate::expr::parse_and_typecheck("r.x <= 2.5", &jsons, &files, &imgs, &unis).unwrap();
+        let (c_tight, cv) = crate::expr::parse_and_typecheck("r.x <= 1.65", &jsons, &files, &imgs, &unis).unwrap();
+        let (c_loose, _) = crate::expr::parse_and_typecheck("r.x <= 3.0", &jsons, &files, &imgs, &unis).unwrap();
         assert_eq!(prove_satisfiable(&c_tight, &cv), Some(true));
         assert_eq!(prove_monotonic_unsat(&c_tight, &p, &pv), Some(true));
         // Loosening must NOT be fast-proved (defers to Z3 for counterexample)
