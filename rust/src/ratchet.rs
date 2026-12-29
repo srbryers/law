@@ -456,6 +456,47 @@ pub fn run(
         });
     }
 
+    // 4c. Auto-tighten `race` max_unfenced / max_unpaired downward when live run beats parent bounds
+    for (key, rspec) in &base_contract.races {
+        let Some(res) = live.race_results.get(key) else {
+            unchanged.push(key.clone());
+            continue;
+        };
+        let tighten_unfenced = rspec
+            .max_unfenced
+            .is_some_and(|bound| res.unfenced_count < bound);
+        let tighten_unpaired = rspec
+            .max_unpaired
+            .is_some_and(|bound| res.unpaired_count < bound);
+        if !tighten_unfenced && !tighten_unpaired {
+            unchanged.push(key.clone());
+            continue;
+        }
+        body_lines.push(format!("race {key} on {} {{", rspec.universe));
+        let mut old_parts = Vec::new();
+        let mut new_parts = Vec::new();
+        if tighten_unfenced {
+            let old_u = rspec.max_unfenced.unwrap();
+            body_lines.push(format!("  max_unfenced <= {}", res.unfenced_count));
+            old_parts.push(format!("max_unfenced <= {old_u}"));
+            new_parts.push(format!("max_unfenced <= {}", res.unfenced_count));
+        }
+        if tighten_unpaired {
+            let old_p = rspec.max_unpaired.unwrap();
+            body_lines.push(format!("  max_unpaired <= {}", res.unpaired_count));
+            old_parts.push(format!("max_unpaired <= {old_p}"));
+            new_parts.push(format!("max_unpaired <= {}", res.unpaired_count));
+        }
+        body_lines.push("}".to_string());
+        body_lines.push(String::new());
+        tightened.push(TightenedRule {
+            key: format!("race:{key}"),
+            old_expr: old_parts.join(", "),
+            new_expr: new_parts.join(", "),
+            live_value: res.unfenced_count as f64,
+        });
+    }
+
     let mut content = format!("law {derived_name}\nabi contract\nextends {rel_base_str}\n\n");
     if body_lines.is_empty() {
         content.push_str("# All ratchets already at live bounds; no overrides emitted.\n");

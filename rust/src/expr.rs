@@ -536,7 +536,12 @@ impl ExprParser {
                         | "covered_count"
                         | "gap_count"
                         | "waived_count"
-                        | "covered_ratio" => {
+                        | "covered_ratio"
+                        | "race_count"
+                        | "unfenced_race_count"
+                        | "min_fallback_ms"
+                        | "bridge_pair_count"
+                        | "unpaired_bridge_count" => {
                             if !matches!(self.bump(), Tok::RParen) {
                                 return Err(format!("{name}() expects ')'"));
                             }
@@ -642,6 +647,11 @@ fn is_numeric_probe(name: &str) -> bool {
         || name.starts_with("covered_ratio(")
         || name.starts_with("tier_count(")
         || name.starts_with("tier_ratio(")
+        || name.starts_with("race_count(")
+        || name.starts_with("unfenced_race_count(")
+        || name.starts_with("min_fallback_ms(")
+        || name.starts_with("bridge_pair_count(")
+        || name.starts_with("unpaired_bridge_count(")
 }
 
 fn record_var(name: &str, expected: Option<Kind>, vars: &mut BTreeMap<String, Kind>) -> Result<Option<Kind>, String> {

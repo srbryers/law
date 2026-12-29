@@ -12,6 +12,7 @@ mod lexer;
 mod paths;
 mod png;
 mod policy;
+mod races;
 mod ratchet;
 mod sha256;
 mod universe;
@@ -405,6 +406,25 @@ fn main() {
                                 }
                             }
                             extra.push_str(&format!(" · completeness {}", cparts.join(", ")));
+                        }
+                    }
+                    if let Some(races_obj) = obj.get("races").and_then(Json::as_obj) {
+                        if !races_obj.is_empty() {
+                            let mut rparts = Vec::new();
+                            for (k, v) in races_obj {
+                                if let Some(vo) = v.as_obj() {
+                                    let sites = match vo.get("total_sites") {
+                                        Some(Json::Num(n)) => *n as usize,
+                                        _ => 0,
+                                    };
+                                    let unf = match vo.get("unfenced_count") {
+                                        Some(Json::Num(n)) => *n as usize,
+                                        _ => 0,
+                                    };
+                                    rparts.push(format!("{k}:{sites} sites ({unf} unfenced)"));
+                                }
+                            }
+                            extra.push_str(&format!(" · races {}", rparts.join(", ")));
                         }
                     }
                     println!(

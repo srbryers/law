@@ -66,6 +66,68 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn is_js_regex_prefix_kw(kw: &str) -> bool {
+    matches!(
+        kw,
+        "return"
+            | "throw"
+            | "case"
+            | "in"
+            | "of"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "yield"
+            | "await"
+            | "new"
+            | "else"
+            | "do"
+    )
+}
+
+/// If `b[start] == b'/'` begins a valid JS/TS single-line regex literal `/pattern/flags`,
+/// returns the byte index immediately after the closing `/flags`.
+fn scan_js_regex(b: &[u8], start: usize) -> Option<usize> {
+    let n = b.len();
+    if start + 1 >= n || b[start] != b'/' || b[start + 1] == b'/' || b[start + 1] == b'*' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < n {
+        let ch = b[i];
+        if ch == b'\n' || ch == b'\r' {
+            return None;
+        }
+        if ch == b'\\' && i + 1 < n {
+            if b[i + 1] == b'\n' || b[i + 1] == b'\r' {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if ch == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if ch == b']' && in_class {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if ch == b'/' && !in_class {
+            i += 1;
+            while i < n && b[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Tokenize source text into executable identifiers, call targets, and string literals
 /// while strictly stripping comments. Linear O(N) single pass with zero-copy borrowing.
 pub fn lex_source<'a>(src: &'a str, style: LangStyle) -> Vec<LexToken<'a>> {
@@ -254,6 +316,22 @@ pub fn lex_source<'a>(src: &'a str, style: LangStyle) -> Vec<LexToken<'a>> {
                 i += 1;
             }
             continue;
+        }
+
+        if style == LangStyle::CStyle && c == b'/' {
+            let can_be_regex = match raw_tokens.last().map(|(_, t)| t) {
+                None => true,
+                Some(RawTok::LParen | RawTok::Other) => true,
+                Some(RawTok::Ident(kw)) => is_js_regex_prefix_kw(kw),
+                Some(RawTok::Str(_) | RawTok::Dot | RawTok::ColonColon | RawTok::Bang) => false,
+            };
+            if can_be_regex {
+                if let Some(after_re) = scan_js_regex(b, i) {
+                    i = after_re;
+                    raw_tokens.push((line, RawTok::Other));
+                    continue;
+                }
+            }
         }
 
         // Quoted strings ("...", `...`, and '...' except Rust lifetimes like `'a`)
@@ -446,6 +524,7 @@ pub fn lex_source<'a>(src: &'a str, style: LangStyle) -> Vec<LexToken<'a>> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum StructTokKind<'a> {
     Ident(&'a str),
+    Num(&'a str),
     Str(Cow<'a, str>),
     Punct(u8),
     ColonColon,
@@ -612,6 +691,23 @@ pub fn lex_structural<'a>(src: &'a str, style: LangStyle) -> Vec<StructToken<'a>
             }
         }
 
+        if style == LangStyle::CStyle && c == b'/' {
+            let can_be_regex = match out.last().map(|t| &t.kind) {
+                None => true,
+                Some(StructTokKind::Ident(kw)) => is_js_regex_prefix_kw(kw),
+                Some(StructTokKind::Punct(p)) => !matches!(p, b')' | b']'),
+                Some(StructTokKind::Num(_) | StructTokKind::Str(_) | StructTokKind::ColonColon) => {
+                    false
+                }
+            };
+            if can_be_regex {
+                if let Some(after_re) = scan_js_regex(b, i) {
+                    i = after_re;
+                    continue;
+                }
+            }
+        }
+
         // Quoted strings ("...", `...`, '...')
         if c == b'"' || (style == LangStyle::CStyle && c == b'`') || c == b'\'' {
             if c == b'\'' && style == LangStyle::RustSwift {
@@ -695,6 +791,26 @@ pub fn lex_structural<'a>(src: &'a str, style: LangStyle) -> Vec<StructToken<'a>
             continue;
         }
 
+        // Numeric literals (preserving `_` separators and optional fractional part)
+        if c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_digit() || b[i] == b'_') {
+                i += 1;
+            }
+            if i + 1 < n && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < n && (b[i].is_ascii_digit() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            out.push(StructToken {
+                line,
+                kind: StructTokKind::Num(&src[start..i]),
+            });
+            continue;
+        }
+
         // Identifiers
         if is_ident_start(c) {
             let start = i;
@@ -737,6 +853,7 @@ pub fn lex_structural<'a>(src: &'a str, style: LangStyle) -> Vec<StructToken<'a>
                 | b'@'
                 | b'.'
                 | b'!'
+                | b'+'
         ) {
             out.push(StructToken {
                 line,
@@ -791,5 +908,20 @@ pub fn run() {
         // Line numbers must be in executable code, not comment line 2
         let mask_tok = toks.iter().find(|t| t.kind == LexKind::Ident && t.text == "MASK").unwrap();
         assert_eq!(mask_tok.line, 7);
+    }
+
+    #[test]
+    fn js_regex_with_quotes_does_not_corrupt_lexing() {
+        let code = r#"
+export function redact(s: string) {
+  return s.replace(/\/Users\/[^/\s"'`]+/g, '/Users/[user]');
+}
+export function trigger() {
+  window.setTimeout(() => location.replace('/'), 650);
+}
+"#;
+        let toks = lex_structural(code, LangStyle::CStyle);
+        assert!(toks.iter().any(|t| matches!(t.kind, StructTokKind::Ident("setTimeout"))));
+        assert!(toks.iter().any(|t| matches!(t.kind, StructTokKind::Num("650"))));
     }
 }

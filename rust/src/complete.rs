@@ -1119,11 +1119,7 @@ pub fn run_static_self_test(rule_name: &str, spec: &CompleteSpec) -> Result<(), 
                 rel_path: format!("__law_synthetic__/leak_{idx}.rs"),
                 symbol: format!("SyntheticLeak{idx}"),
             },
-            EntitySig {
-                kind: "rust_enum".into(),
-                line: 1,
-                variants: vec!["Alpha".into(), "Beta".into()],
-            },
+            EntitySig::simple("rust_enum", 1, vec!["Alpha".into(), "Beta".into()]),
         );
     }
     let leak_u = ExtractedUniverse::from_entities(
@@ -1159,11 +1155,11 @@ pub fn run_static_self_test(rule_name: &str, spec: &CompleteSpec) -> Result<(), 
         let mut ents = BTreeMap::new();
         ents.insert(
             key.clone(),
-            EntitySig {
-                kind: "rust_enum".into(),
-                line: 1,
-                variants: vec!["Alpha".into(), "Beta".into(), "Gamma".into()],
-            },
+            EntitySig::simple(
+                "rust_enum",
+                1,
+                vec!["Alpha".into(), "Beta".into(), "Gamma".into()],
+            ),
         );
         let syn_u = ExtractedUniverse::from_entities(
             spec.universe.clone(),
@@ -1217,11 +1213,7 @@ pub fn run_static_self_test(rule_name: &str, spec: &CompleteSpec) -> Result<(), 
         let mut ents = BTreeMap::new();
         ents.insert(
             key.clone(),
-            EntitySig {
-                kind: "rust_enum".into(),
-                line: 1,
-                variants: vec!["Alpha".into(), "Beta".into()],
-            },
+            EntitySig::simple("rust_enum", 1, vec!["Alpha".into(), "Beta".into()]),
         );
         let syn_u = ExtractedUniverse::from_entities(
             spec.universe.clone(),
@@ -1279,11 +1271,7 @@ pub fn run_static_self_test(rule_name: &str, spec: &CompleteSpec) -> Result<(), 
             };
             ents.insert(
                 key.clone(),
-                EntitySig {
-                    kind: "rust_enum".into(),
-                    line: 1,
-                    variants: vec!["Alpha".into(), "Beta".into()],
-                },
+                EntitySig::simple("rust_enum", 1, vec!["Alpha".into(), "Beta".into()]),
             );
             reg.insert(
                 key,
@@ -1444,11 +1432,7 @@ pub fn run_live_drop_falsification(
                 rel_path: format!("__law_live_drop__/leak_{idx}.rs"),
                 symbol: format!("LiveDropLeak{idx}"),
             },
-            EntitySig {
-                kind: "rust_enum".into(),
-                line: 1,
-                variants: vec!["A".into(), "B".into()],
-            },
+            EntitySig::simple("rust_enum", 1, vec!["A".into(), "B".into()]),
         );
     }
     if evaluate_complete(
@@ -1483,11 +1467,11 @@ mod tests {
         };
         ents.insert(
             k1.clone(),
-            EntitySig {
-                kind: "rust_enum".into(),
-                line: 10,
-                variants: vec!["Idle".into(), "Active".into(), "Revoked".into()],
-            },
+            EntitySig::simple(
+                "rust_enum",
+                10,
+                vec!["Idle".into(), "Active".into(), "Revoked".into()],
+            ),
         );
         let u = ExtractedUniverse::from_entities(
             "rust_sms".into(),

@@ -13,11 +13,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::complete::{self, CompleteEvalResult, CompleteSpec, SpecTokens, Tier};
-use crate::expr::{self, Expr, Kind, Scalar, Val};
+use crate::expr::{self, CmpOp, Expr, Kind, Scalar, Val};
 use crate::fast_smt;
 use crate::json::{self, Json};
 use crate::lexer::{self, LangStyle, LexKind};
 use crate::png::RgbImage;
+use crate::races::{self, RaceAllowEntry, RaceEvalResult, RaceSpec, TimingBound, TimingRhs};
 use crate::sha256::sha256_hex;
 use crate::universe::{self, ExtractedUniverse, ExtractorKind};
 
@@ -121,6 +122,7 @@ pub struct Contract {
     pub oracles: crate::json::SmallMap<String, OracleSpec>,
     pub universes: crate::json::SmallMap<String, UniverseSpec>,
     pub completes: crate::json::SmallMap<String, CompleteSpec>,
+    pub races: crate::json::SmallMap<String, RaceSpec>,
     pub forbids: crate::json::SmallMap<String, ForbidSpec>,
     pub checks: crate::json::SmallMap<String, CheckSpec>,
     pub rejects: BTreeMap<String, BTreeMap<String, Scalar>>,
@@ -308,6 +310,7 @@ impl Contract {
         let mut oracles: crate::json::SmallMap<String, OracleSpec> = crate::json::SmallMap::new();
         let mut universes: crate::json::SmallMap<String, UniverseSpec> = crate::json::SmallMap::new();
         let mut completes: crate::json::SmallMap<String, CompleteSpec> = crate::json::SmallMap::new();
+        let mut races: crate::json::SmallMap<String, RaceSpec> = crate::json::SmallMap::new();
         let mut forbids: crate::json::SmallMap<String, ForbidSpec> = crate::json::SmallMap::new();
         let mut checks: crate::json::SmallMap<String, CheckSpec> = crate::json::SmallMap::new();
         let mut rejects: BTreeMap<String, BTreeMap<String, Scalar>> = BTreeMap::new();
@@ -316,6 +319,7 @@ impl Contract {
         let mut raw_rejects: Vec<(usize, String, String)> = Vec::new();
         let mut saw_decl = false;
         let mut active_complete: Option<PendingComplete> = None;
+        let mut active_race: Option<PendingRace> = None;
 
         for (idx, raw_line) in source.lines().enumerate() {
             let lineno = idx + 1;
@@ -324,6 +328,28 @@ impl Contract {
                 continue;
             }
             let step = (|| -> Result<(), String> {
+                if let Some(pr) = active_race.as_mut() {
+                    if s == "}" {
+                        let pending = active_race.take().unwrap();
+                        let pline = pending.lineno;
+                        finalize_race(pending, &parent, &mut races)
+                            .map_err(|e| format!("(race at line {pline}) {e}"))?;
+                        return Ok(());
+                    }
+                    if let Some(before_close) = s.strip_suffix('}') {
+                        let trimmed = before_close.trim();
+                        if !trimmed.is_empty() {
+                            apply_race_clause(pr, trimmed)?;
+                        }
+                        let pending = active_race.take().unwrap();
+                        let pline = pending.lineno;
+                        finalize_race(pending, &parent, &mut races)
+                            .map_err(|e| format!("(race at line {pline}) {e}"))?;
+                        return Ok(());
+                    }
+                    apply_race_clause(pr, &s)?;
+                    return Ok(());
+                }
                 if active_complete.is_some() && is_complete_clause_line(&s) {
                     apply_complete_clause(active_complete.as_mut().unwrap(), &s)?;
                     return Ok(());
@@ -385,6 +411,7 @@ impl Contract {
                     oracles = p.oracles.clone();
                     universes = p.universes.clone();
                     completes = p.completes.clone();
+                    races = p.races.clone();
                     forbids = p.forbids.clone();
                     checks = p.checks.clone();
                     rejects = p.rejects.clone();
@@ -609,7 +636,7 @@ impl Contract {
                         })?;
                     let kind = ExtractorKind::parse(kind_raw.trim()).ok_or_else(|| {
                         format!(
-                            "unknown universe extractor {:?} (expected files, rust_state_machines, ts_state_machines, swift_state_machines, or sql_status_machines)",
+                            "unknown universe extractor {:?} (expected files, rust_state_machines, ts_state_machines, swift_state_machines, sql_status_machines, async_races, or bridge_pairs)",
                             kind_raw.trim()
                         )
                     })?;
@@ -663,6 +690,26 @@ impl Contract {
                         apply_complete_clause(&mut pending, inline_tail)?;
                     }
                     active_complete = Some(pending);
+                    return Ok(());
+                }
+
+                if let Some(rest) = s.strip_prefix("race ") {
+                    let ((key, uni), inline_body, closed) = split_race_header(rest)?;
+                    let base_override = races.get(&key).cloned();
+                    let mut pending = PendingRace::new(lineno, key, uni, base_override)?;
+                    if !inline_body.is_empty() {
+                        for stmt in inline_body.split(';') {
+                            let st = stmt.trim();
+                            if !st.is_empty() {
+                                apply_race_clause(&mut pending, st)?;
+                            }
+                        }
+                    }
+                    if closed {
+                        finalize_race(pending, &parent, &mut races)?;
+                    } else {
+                        active_race = Some(pending);
+                    }
                     return Ok(());
                 }
 
@@ -744,6 +791,13 @@ impl Contract {
             if let Err(e) = step {
                 return Err(format!("line {lineno}: {e}"));
             }
+        }
+
+        if let Some(pending) = active_race.take() {
+            return Err(format!(
+                "line {}: unterminated `race {}` block (missing closing '}}')",
+                pending.lineno, pending.name
+            ));
         }
 
         if let Some(pending) = active_complete.take() {
@@ -852,6 +906,32 @@ impl Contract {
             }
         }
 
+        for (k, rspec) in &races {
+            let Some(uspec) = universes.get(&rspec.universe) else {
+                return Err(format!("race {k}: unknown universe {:?}", rspec.universe));
+            };
+            if !matches!(
+                uspec.kind,
+                ExtractorKind::AsyncRaces | ExtractorKind::BridgePairs
+            ) {
+                return Err(format!(
+                    "race {k}: universe {:?} uses extractor {}, expected async_races or bridge_pairs",
+                    rspec.universe,
+                    uspec.kind.as_str()
+                ));
+            }
+            if let Some(tb) = &rspec.js_fallback_ms {
+                if let TimingRhs::JsonField(field) = &tb.rhs {
+                    let root_name = field.split('.').next().unwrap_or("");
+                    if !jsons.contains_key(root_name) {
+                        return Err(format!(
+                            "race {k}: unknown json artifact {root_name:?} in js_fallback_ms ({field})"
+                        ));
+                    }
+                }
+            }
+        }
+
         let json_names = crate::json::bset(jsons.keys().cloned());
         let count_names = crate::json::bset(sources.keys().chain(files.keys()).cloned());
         let image_names = crate::json::bset(images.keys().cloned());
@@ -918,9 +998,14 @@ impl Contract {
             rejects.insert(key, muts);
         }
 
-        if checks.is_empty() && forbids.is_empty() && oracles.is_empty() && completes.is_empty() {
+        if checks.is_empty()
+            && forbids.is_empty()
+            && oracles.is_empty()
+            && completes.is_empty()
+            && races.is_empty()
+        {
             return Err(
-                "contract must declare at least one forbid, measure, ratchet, oracle, or complete"
+                "contract must declare at least one forbid, measure, ratchet, oracle, complete, or race"
                     .into(),
             );
         }
@@ -947,6 +1032,7 @@ impl Contract {
             oracles,
             universes,
             completes,
+            races,
             forbids,
             checks,
             rejects,
@@ -988,6 +1074,14 @@ impl Contract {
         for (key, cspec) in &self.completes {
             complete::run_static_self_test(key, cspec)?;
             obligations.push(format!("complete_self_test {key}"));
+        }
+
+        // 1c. Exact-rational SMT bound checks + automatic anti-vacuity self-tests for every `race` rule (Axiom A4)
+        for (key, rspec) in &self.races {
+            races::prove_race_static_smt(key, rspec)?;
+            obligations.push(format!("race_smt {key}"));
+            races::run_static_self_test(key, rspec)?;
+            obligations.push(format!("race_self_test {key}"));
         }
 
         // 2. Collect Z3 jobs only when the exact-rational fast prover cannot certify them
@@ -1077,6 +1171,14 @@ impl Contract {
                     .ok_or_else(|| format!("{tag}: dropped complete {ckey:?}"))?;
                 complete::check_complete_monotonicity(ckey, pc, cc, &tag)?;
                 obligations.push(format!("monotonic_complete {ckey} ({tag})"));
+            }
+            for (rkey, pr) in &prev.races {
+                let cr = self
+                    .races
+                    .get(rkey)
+                    .ok_or_else(|| format!("{tag}: dropped race {rkey:?}"))?;
+                races::check_race_monotonicity(rkey, pr, cr, &tag)?;
+                obligations.push(format!("monotonic_race {rkey} ({tag})"));
             }
             for (akey, pspec) in &prev.jsons {
                 let cspec = self
@@ -1625,6 +1727,23 @@ impl Contract {
             completeness_results.insert(cname.clone(), eval_res);
         }
 
+        // 3c. Evaluate `race` rules + live synthetic-injection anti-vacuity falsifications (Law v2.2)
+        let mut races_json: BTreeMap<String, Json> = BTreeMap::new();
+        let mut race_results: BTreeMap<String, RaceEvalResult> = BTreeMap::new();
+        for (rname, rspec) in &self.races {
+            let uni = extracted_universes
+                .get(&rspec.universe)
+                .ok_or_else(|| format!("race {rname}: missing universe {:?}", rspec.universe))?;
+            let eval_res = races::evaluate_race_rule(rname, rspec, uni, &json_docs)?;
+            obligations.push(format!("race {rname}"));
+
+            races::run_live_injection_falsification(rname, rspec, uni, &json_docs)?;
+            obligations.push(format!("race_reject_live {rname}"));
+
+            races_json.insert(rname.clone(), eval_res.to_json());
+            race_results.insert(rname.clone(), eval_res);
+        }
+
         // 4. Evaluate measures & ratchets + live reject anti-vacuity mutations
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (k, v) in &source_files {
@@ -1648,6 +1767,8 @@ impl Contract {
                     &extracted_universes,
                     &universe_complete_results,
                 )? {
+                    probe_vals.insert(var.clone(), v);
+                } else if let Some(v) = races::compute_race_probe(var, &extracted_universes)? {
                     probe_vals.insert(var.clone(), v);
                 }
             }
@@ -1805,6 +1926,8 @@ impl Contract {
             oracles: oracle_summary,
             completeness: completeness_json,
             completeness_results,
+            races: races_json,
+            race_results,
         })
     }
 }
@@ -1816,6 +1939,8 @@ pub struct LiveReport {
     pub oracles: BTreeMap<String, Json>,
     pub completeness: BTreeMap<String, Json>,
     pub completeness_results: BTreeMap<String, CompleteEvalResult>,
+    pub races: BTreeMap<String, Json>,
+    pub race_results: BTreeMap<String, RaceEvalResult>,
 }
 
 struct PendingComplete {
@@ -2097,6 +2222,281 @@ fn finalize_complete(
         }
     }
     completes.insert(p.name, spec);
+    Ok(())
+}
+
+struct PendingRace {
+    lineno: usize,
+    name: String,
+    universe: String,
+    min_fallback_ms: Option<(CmpOp, f64, String)>,
+    js_fallback_ms: Option<TimingBound>,
+    require_cancel_on: Vec<String>,
+    require_monotonic_fence: bool,
+    max_unfenced: Option<usize>,
+    max_unpaired: Option<usize>,
+    allows: Vec<RaceAllowEntry>,
+}
+
+impl PendingRace {
+    fn new(
+        lineno: usize,
+        name: String,
+        universe: String,
+        inherited: Option<RaceSpec>,
+    ) -> Result<Self, String> {
+        if let Some(prev) = inherited {
+            if prev.universe != universe {
+                return Err(format!(
+                    "child cannot change universe of inherited race {name} ({:?} -> {:?})",
+                    prev.universe, universe
+                ));
+            }
+            Ok(Self {
+                lineno,
+                name,
+                universe,
+                min_fallback_ms: prev.min_fallback_ms,
+                js_fallback_ms: prev.js_fallback_ms,
+                require_cancel_on: prev.require_cancel_on,
+                require_monotonic_fence: prev.require_monotonic_fence,
+                max_unfenced: prev.max_unfenced,
+                max_unpaired: prev.max_unpaired,
+                allows: prev.allows,
+            })
+        } else {
+            Ok(Self {
+                lineno,
+                name,
+                universe,
+                min_fallback_ms: None,
+                js_fallback_ms: None,
+                require_cancel_on: Vec::new(),
+                require_monotonic_fence: false,
+                max_unfenced: None,
+                max_unpaired: None,
+                allows: Vec::new(),
+            })
+        }
+    }
+}
+
+fn split_race_header(rest: &str) -> Result<((String, String), String, bool), String> {
+    let trimmed = rest.trim();
+    let (key, after_key) = trimmed
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| "expected `race <rule_id> on <universe> {`".to_string())?;
+    let key = key.trim();
+    if !is_valid_name(key) {
+        return Err(format!("invalid race rule name {key:?}"));
+    }
+    let after_on = after_key
+        .trim_start()
+        .strip_prefix("on ")
+        .ok_or_else(|| "expected `race <rule_id> on <universe> {`".to_string())?
+        .trim_start();
+    let (uni_raw, brace_tail) = after_on
+        .split_once('{')
+        .ok_or_else(|| "expected `{` after `race <rule_id> on <universe>`".to_string())?;
+    let uni = uni_raw.trim();
+    if !is_valid_name(uni) {
+        return Err(format!("invalid universe name {uni:?} in race {key}"));
+    }
+    let tail = brace_tail.trim();
+    if let Some(before_close) = tail.strip_suffix('}') {
+        Ok((
+            (key.to_string(), uni.to_string()),
+            before_close.trim().to_string(),
+            true,
+        ))
+    } else {
+        Ok(((key.to_string(), uni.to_string()), tail.to_string(), false))
+    }
+}
+
+fn parse_string_list_brackets(raw: &str) -> Result<Vec<String>, String> {
+    let inner = raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("expected bracketed string list [...], got {raw:?}"))?
+        .trim();
+    if inner.is_empty() {
+        return Err("empty list [] is not allowed".into());
+    }
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while !rest.is_empty() {
+        let (item, after) = parse_single_quoted_prefix(rest)?;
+        out.push(item);
+        let after = after.trim_start();
+        if after.is_empty() {
+            break;
+        }
+        rest = after
+            .strip_prefix(',')
+            .ok_or_else(|| format!("expected ',' in string list near {after:?}"))?
+            .trim_start();
+    }
+    Ok(out)
+}
+
+fn parse_cmp_num_clause(raw: &str, field: &str) -> Result<(CmpOp, f64, String), String> {
+    let s = raw.trim();
+    let (op, val_raw) = if let Some(r) = s.strip_prefix(">=") {
+        (CmpOp::Ge, r.trim())
+    } else if let Some(r) = s.strip_prefix('>') {
+        (CmpOp::Gt, r.trim())
+    } else {
+        return Err(format!("{field} expects `>= <ms>` or `> <ms>`, got {s:?}"));
+    };
+    let scalar = expr::parse_scalar_literal(val_raw)?;
+    match scalar {
+        Scalar::Num(v, raw_num) if v >= 0.0 => Ok((op, v, raw_num)),
+        _ => Err(format!(
+            "{field} expects non-negative numeric literal, got {val_raw:?}"
+        )),
+    }
+}
+
+fn parse_upper_int_clause(raw: &str, field: &str) -> Result<usize, String> {
+    let s = raw.trim();
+    let val_raw = s.strip_prefix("<=").map(str::trim).unwrap_or(s);
+    val_raw
+        .parse::<usize>()
+        .map_err(|_| format!("{field} expects non-negative integer, got {raw:?}"))
+}
+
+fn apply_race_clause(p: &mut PendingRace, raw: &str) -> Result<(), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(());
+    }
+    if let Some(rest) = s.strip_prefix("min_fallback_ms") {
+        let rest = rest.trim();
+        if !rest.starts_with('>') {
+            return Err(format!(
+                "min_fallback_ms expects `>= <ms>` or `> <ms>`, got {rest:?}"
+            ));
+        }
+        p.min_fallback_ms = Some(parse_cmp_num_clause(rest, "min_fallback_ms")?);
+        return Ok(());
+    }
+    if let Some(rest) = s.strip_prefix("js_fallback_ms") {
+        let rest = rest.trim();
+        let (op, rhs_raw) = if let Some(r) = rest.strip_prefix(">=") {
+            (CmpOp::Ge, r.trim())
+        } else if let Some(r) = rest.strip_prefix('>') {
+            (CmpOp::Gt, r.trim())
+        } else {
+            return Err(format!(
+                "js_fallback_ms expects `> <bound>` or `>= <bound>`, got {rest:?}"
+            ));
+        };
+        let rhs = if let Ok(Scalar::Num(v, raw_num)) = expr::parse_scalar_literal(rhs_raw) {
+            TimingRhs::Literal(v, raw_num)
+        } else if rhs_raw.contains('.')
+            && rhs_raw
+                .split('.')
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            TimingRhs::JsonField(rhs_raw.to_string())
+        } else {
+            return Err(format!(
+                "js_fallback_ms expects numeric literal or json.field, got {rhs_raw:?}"
+            ));
+        };
+        p.js_fallback_ms = Some(TimingBound { op, rhs });
+        return Ok(());
+    }
+    if let Some(rest) = s.strip_prefix("require_cancel_on") {
+        let hooks = parse_string_list_brackets(rest)?;
+        for h in hooks {
+            if !p.require_cancel_on.contains(&h) {
+                p.require_cancel_on.push(h);
+            }
+        }
+        return Ok(());
+    }
+    if s == "require_monotonic_fence" {
+        p.require_monotonic_fence = true;
+        return Ok(());
+    }
+    if let Some(rest) = s.strip_prefix("max_unfenced") {
+        p.max_unfenced = Some(parse_upper_int_clause(rest, "max_unfenced")?);
+        return Ok(());
+    }
+    if let Some(rest) = s.strip_prefix("max_unpaired") {
+        p.max_unpaired = Some(parse_upper_int_clause(rest, "max_unpaired")?);
+        return Ok(());
+    }
+    if let Some(rest) = s.strip_prefix("allow ") {
+        let trimmed = rest.trim();
+        let (pattern, tail) = if trimmed.starts_with('"') {
+            parse_single_quoted_prefix(trimmed)?
+        } else {
+            match trimmed.split_once(char::is_whitespace) {
+                Some((pat, t)) => (pat.to_string(), t.trim()),
+                None => (trimmed.to_string(), ""),
+            }
+        };
+        if pattern.is_empty() {
+            return Err("allow pattern cannot be empty".into());
+        }
+        let reason = if tail.is_empty() {
+            String::new()
+        } else if let Some(r_raw) = tail.strip_prefix("reason ") {
+            let (r, rem) = parse_single_quoted_prefix(r_raw)?;
+            if !rem.is_empty() {
+                return Err(format!("unexpected trailing tokens after allow reason: {rem:?}"));
+            }
+            r
+        } else if tail.starts_with('"') {
+            let (r, rem) = parse_single_quoted_prefix(tail)?;
+            if !rem.is_empty() {
+                return Err(format!("unexpected trailing tokens after allow reason: {rem:?}"));
+            }
+            r
+        } else {
+            tail.to_string()
+        };
+        if !p.allows.iter().any(|a| a.pattern == pattern) {
+            p.allows.push(RaceAllowEntry { pattern, reason });
+        }
+        return Ok(());
+    }
+    Err(format!("unexpected race clause {s:?}"))
+}
+
+fn finalize_race(
+    p: PendingRace,
+    parent: &Option<Box<Contract>>,
+    races: &mut crate::json::SmallMap<String, RaceSpec>,
+) -> Result<(), String> {
+    let spec = RaceSpec {
+        universe: p.universe,
+        min_fallback_ms: p.min_fallback_ms,
+        js_fallback_ms: p.js_fallback_ms,
+        require_cancel_on: p.require_cancel_on,
+        require_monotonic_fence: p.require_monotonic_fence,
+        max_unfenced: p.max_unfenced,
+        max_unpaired: p.max_unpaired,
+        allows: p.allows,
+    };
+    if spec.is_empty() {
+        return Err(format!("race {} has no active constraints", p.name));
+    }
+    if let Some(par) = parent {
+        if let Some(prev) = par.races.get(&p.name) {
+            races::check_race_monotonicity(
+                &p.name,
+                prev,
+                &spec,
+                &format!("extends:{}", par.name),
+            )?;
+        }
+    }
+    races.insert(p.name, spec);
     Ok(())
 }
 
@@ -2809,6 +3209,41 @@ pub fn format_brief(
         out.push('\n');
     }
 
+    if !contract.races.is_empty() {
+        out.push_str("RACE PREVENTION OBLIGATIONS (timing, teardown & monotonic fences):\n");
+        for (k, r) in &contract.races {
+            let mut reqs = vec![format!("on {}", r.universe)];
+            if let Some((op, _, ref raw)) = r.min_fallback_ms {
+                let s = if op == CmpOp::Gt { ">" } else { ">=" };
+                reqs.push(format!("min_fallback_ms {s} {raw}"));
+            }
+            if let Some(tb) = &r.js_fallback_ms {
+                let s = if tb.op == CmpOp::Gt { ">" } else { ">=" };
+                match &tb.rhs {
+                    TimingRhs::Literal(_, raw) => reqs.push(format!("js_fallback_ms {s} {raw}")),
+                    TimingRhs::JsonField(f) => reqs.push(format!("js_fallback_ms {s} {f}")),
+                }
+            }
+            if !r.require_cancel_on.is_empty() {
+                reqs.push(format!("require_cancel_on {:?}", r.require_cancel_on));
+            }
+            if r.require_monotonic_fence {
+                reqs.push("require_monotonic_fence".into());
+            }
+            if let Some(mu) = r.max_unfenced {
+                reqs.push(format!("max_unfenced <= {mu}"));
+            }
+            if let Some(mp) = r.max_unpaired {
+                reqs.push(format!("max_unpaired <= {mp}"));
+            }
+            if !r.allows.is_empty() {
+                reqs.push(format!("{} allow(s)", r.allows.len()));
+            }
+            out.push_str(&format!("  - {k} ({})\n", reqs.join("; ")));
+        }
+        out.push('\n');
+    }
+
     let mut fresh_lines = Vec::new();
     for (k, j) in &contract.jsons {
         if !j.fresh_after.is_empty() {
@@ -2938,6 +3373,9 @@ pub fn verify(
         out.insert("oracles".into(), Json::Obj(live.oracles));
         if !live.completeness.is_empty() {
             out.insert("completeness".into(), Json::Obj(live.completeness));
+        }
+        if !live.races.is_empty() {
+            out.insert("races".into(), Json::Obj(live.races));
         }
         out.insert("implementation".into(), Json::Str("verified".into()));
     } else {
