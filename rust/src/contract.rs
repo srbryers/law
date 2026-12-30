@@ -484,9 +484,11 @@ impl Contract {
                             .map_err(|e| format!("(trace at line {pline}) {e}"))?;
                     }
                 }
-                if active_complete.is_some() && is_complete_clause_line(&s) {
-                    apply_complete_clause(active_complete.as_mut().unwrap(), &s)?;
-                    return Ok(());
+                if let Some(pc) = active_complete.as_mut() {
+                    if is_complete_clause_line(&s) {
+                        apply_complete_clause(pc, &s)?;
+                        return Ok(());
+                    }
                 }
                 if let Some(pending) = active_complete.take() {
                     let pline = pending.lineno;
@@ -1376,7 +1378,8 @@ impl Contract {
         }
 
         // 2. Collect Z3 jobs only when the exact-rational fast prover cannot certify them
-        let mut jobs: Vec<(String, BTreeMap<String, Kind>, Vec<String>, &'static str)> = Vec::new();
+        type Z3Job = (String, BTreeMap<String, Kind>, Vec<String>, &'static str);
+        let mut jobs: Vec<Z3Job> = Vec::new();
         for (key, spec) in &self.checks {
             if fast_smt::prove_satisfiable(&spec.expr, &spec.vars) == Some(true) {
                 obligations.push(format!("satisfiable {key}"));
@@ -3903,40 +3906,38 @@ fn digest_file_set_cached(
     paths: &[PathBuf],
     cache: &mut BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<String, String> {
+    type DigestItem = (usize, Option<(PathBuf, Vec<u8>)>, String);
     if paths.len() >= 4 {
         let n_threads = paths.len().min(6);
         let cache_ref = &*cache;
-        let loaded: Result<Vec<Vec<(usize, Option<(PathBuf, Vec<u8>)>, String)>>, String> =
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for tid in 0..n_threads {
-                    handles.push(s.spawn(
-                        move || -> Result<Vec<(usize, Option<(PathBuf, Vec<u8>)>, String)>, String> {
-                            let mut out = Vec::new();
-                            for idx in (tid..paths.len()).step_by(n_threads) {
-                                let p = &paths[idx];
-                                let name = p
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy())
-                                    .unwrap_or_default();
-                                if let Some(existing) = cache_ref.get(p) {
-                                    out.push((idx, None, format!("{name}:{}", sha256_hex(existing))));
-                                } else {
-                                    let bytes = fs::read(p)
-                                        .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-                                    let digest = format!("{name}:{}", sha256_hex(&bytes));
-                                    out.push((idx, Some((p.clone(), bytes)), digest));
-                                }
-                            }
-                            Ok(out)
-                        },
-                    ));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("digest worker"))
-                    .collect()
-            });
+        let loaded: Result<Vec<Vec<DigestItem>>, String> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for tid in 0..n_threads {
+                handles.push(s.spawn(move || -> Result<Vec<DigestItem>, String> {
+                    let mut out = Vec::new();
+                    for idx in (tid..paths.len()).step_by(n_threads) {
+                        let p = &paths[idx];
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default();
+                        if let Some(existing) = cache_ref.get(p) {
+                            out.push((idx, None, format!("{name}:{}", sha256_hex(existing))));
+                        } else {
+                            let bytes = fs::read(p)
+                                .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+                            let digest = format!("{name}:{}", sha256_hex(&bytes));
+                            out.push((idx, Some((p.clone(), bytes)), digest));
+                        }
+                    }
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("digest worker"))
+                .collect()
+        });
         let mut parts = vec![String::new(); paths.len()];
         for batch in loaded? {
             for (idx, opt_entry, part) in batch {

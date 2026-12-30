@@ -70,10 +70,10 @@ fn check_doubling_lemma() -> Result<(), String> {
 }
 
 fn compare_flags(a: &str, b: &str) -> (String, String, String, String) {
-    let lt = crate::json::s2("fp.lt", &a, &b);
+    let lt = crate::json::s2("fp.lt", a, b);
     (
         lt.clone(),
-        crate::json::s2("fp.eq", &a, &b),
+        crate::json::s2("fp.eq", a, b),
         neg(&lt),
         format!("(or (fp.isNaN {a}) (fp.isNaN {b}))"),
     )
@@ -505,7 +505,7 @@ fn eval_fp_smt(
                     "floor" => "RTN",
                     _ => "RNA",
                 };
-                Ok(("f64", crate::json::s2("fp.roundToIntegral", &mode, &a)))
+                Ok(("f64", crate::json::s2("fp.roundToIntegral", mode, &a)))
             }
             ("minnum" | "maxnum", 2) => {
                 let a = child_f64(&args[0])?;
@@ -881,7 +881,7 @@ pub(crate) fn translate_fp(
                   r: u32,
                   vals: Vec<String>|
      -> Result<(), String> {
-        if r >= 8 && r < 16 {
+        if (8..16).contains(&r) {
             return Err("clobbering preserved register".into());
         }
         regs.insert(r, vals);
@@ -1034,7 +1034,7 @@ pub(crate) fn translate_fp(
         } else if single == 0x9E67_0000 {
             put_fp(&mut regs, rd, vec![fp_literal(read_x(&integers, rn)?)])?;
         } else if matches!(w & 0xFF80_0000, 0xD280_0000 | 0xF280_0000 | 0x9280_0000) {
-            let shift = (((w >> 21) & 3) * 16) as u32;
+            let shift = ((w >> 21) & 3) * 16;
             let mut v = (((w >> 5) & 65535) as u64) << shift;
             if (w >> 29) == 7 {
                 v |= read_x(&integers, rd)? & !(65535u64 << shift);
@@ -1122,7 +1122,7 @@ pub(crate) fn translate_fp(
                 let (ca, cb) = compared
                     .as_ref()
                     .ok_or_else(|| "missing comparison".to_string())?;
-                let gt = crate::json::s2("fp.gt", &ca, &cb);
+                let gt = crate::json::s2("fp.gt", ca, cb);
                 test = if cc == 12 { gt } else { neg(&gt) };
             }
             let mut alt = read_w(&integers, rm)?;
@@ -1182,7 +1182,7 @@ pub(crate) fn query_fp(
         .actual
         .iter()
         .zip(expected.iter())
-        .map(|(a, e)| crate::json::s2("distinct", &a, &e))
+        .map(|(a, e)| crate::json::s2("distinct", a, e))
         .collect();
     let inputs: Vec<String> = (0..law.inputs.len()).map(|i| format!("a{i}")).collect();
     let body = format!("(or {})", terms.join(" "));

@@ -4,8 +4,8 @@
 //! universe `U` (`|U| >= 1`), enforcing:
 //!   - A1: Non-vacuous universe (`|U| >= 1`) and fresh inputs
 //!   - A2: Comment-stripped executable spec token & variant coverage, `max_fan_in`,
-//!         and solver receipt validation (`passed && proved > 0 && proved == obligations && can_fail >= 1`,
-//!         plus `trace_rows >= min_trace_rows` and `machine_proved` for higher tiers)
+//!     and solver receipt validation (`passed && proved > 0 && proved == obligations && can_fail >= 1`,
+//!     plus `trace_rows >= min_trace_rows` and `machine_proved` for higher tiers)
 //!   - A3: Monotonic lattice inheritance (`extends` / `--against`) and per-entity no-downgrade
 //!   - A4: Automatic static synthetic-leak and live-drop anti-vacuity falsifications
 
@@ -345,7 +345,7 @@ fn check_executable_spec_binding(
 
     let lookup_sym = explicit_symbol.unwrap_or(&key.symbol);
     let short_sym = lookup_sym
-        .rsplit(|c| c == '.' || c == ':')
+        .rsplit(['.', ':'])
         .find(|s| !s.is_empty())
         .unwrap_or(lookup_sym);
     let symbol_hit =
@@ -704,10 +704,12 @@ fn ingest_receipt_record(entry: &mut SpecReceipt, obj: &BTreeMap<String, Json>) 
             if !exp.is_empty() && exp != "ok" {
                 entry.can_fail = entry.can_fail.saturating_add(1);
             }
-        } else if engine.eq_ignore_ascii_case("lean") && sorry == 0 && axioms == 0 {
-            if json_u64(obj.get("theorems")).unwrap_or(0) > 0 {
-                entry.can_fail = entry.can_fail.saturating_add(1);
-            }
+        } else if engine.eq_ignore_ascii_case("lean")
+            && sorry == 0
+            && axioms == 0
+            && json_u64(obj.get("theorems")).unwrap_or(0) > 0
+        {
+            entry.can_fail = entry.can_fail.saturating_add(1);
         }
     }
 
@@ -1309,6 +1311,7 @@ pub fn run_static_self_test(rule_name: &str, spec: &CompleteSpec) -> Result<(), 
 /// Runs live-drop anti-vacuity falsification on real workspace data (Axiom A4):
 /// Drops/corrupts a real binding from `M` (or sets one receipt's `proved = 0`)
 /// and asserts live evaluation fails.
+#[allow(clippy::too_many_arguments)]
 pub fn run_live_drop_falsification(
     rule_name: &str,
     spec: &CompleteSpec,

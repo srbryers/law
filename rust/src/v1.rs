@@ -867,7 +867,7 @@ impl LawV1 {
                 V1Type::Int => "Int",
                 V1Type::Bool => "Bool",
             };
-            decls.push(crate::json::s2("declare-const", &v, &sort));
+            decls.push(crate::json::s2("declare-const", v, sort));
         }
         let init: Vec<String> = self
             .initial
@@ -1019,7 +1019,8 @@ impl LawV1 {
                     }
                     (V1Type::Int, Json::Num(n)) if n.is_finite() && n.fract() == 0.0 => {
                         let iv = *n as i128;
-                        if self.machine.is_some() && !(iv >= -(1i128 << 63) && iv < (1i128 << 63)) {
+                        if self.machine.is_some() && !(-(1i128 << 63)..(1i128 << 63)).contains(&iv)
+                        {
                             return Err("outside i64".into());
                         }
                         V1Val::Int(iv)

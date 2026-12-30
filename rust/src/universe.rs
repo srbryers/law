@@ -935,12 +935,11 @@ pub fn extract_ts_file(rel: &str, src: &str, out: &mut BTreeMap<EntityKey, Entit
                             }
                             k = gen_end;
                         }
-                        if is_punct(&toks, k, b'(') {
-                            if matches!(as_ident(&toks, k + 1), Some("true" | "false"))
-                                && is_punct(&toks, k + 2, b')')
-                            {
-                                is_bool_state = true;
-                            }
+                        if is_punct(&toks, k, b'(')
+                            && matches!(as_ident(&toks, k + 1), Some("true" | "false"))
+                            && is_punct(&toks, k + 2, b')')
+                        {
+                            is_bool_state = true;
                         }
                         if is_bool_state {
                             if let Some((_, _, _, hooks)) = scope_stack.last_mut() {
@@ -1015,10 +1014,7 @@ fn extract_swift_enum_cases(toks: &[StructToken<'_>], open_brace: usize) -> (Vec
         }
         if is_ident(toks, i, "case") {
             i += 1;
-            loop {
-                let Some(cname) = as_ident(toks, i) else {
-                    break;
-                };
+            while let Some(cname) = as_ident(toks, i) {
                 if is_swift_decl_keyword(cname) {
                     break;
                 }
@@ -1179,8 +1175,8 @@ fn scan_sql_fragment(
                     let end = skip_balanced(&toks, i + 5, b'(', b')');
                     let mut variants = Vec::new();
                     let mut seen = BTreeSet::new();
-                    for j in (i + 6)..end.saturating_sub(1) {
-                        if let StructTokKind::Str(s) = &toks[j].kind {
+                    for tok in &toks[(i + 6)..end.saturating_sub(1)] {
+                        if let StructTokKind::Str(s) = &tok.kind {
                             let v = s.to_string();
                             if !v.is_empty() && seen.insert(v.clone()) {
                                 variants.push(v);
@@ -1218,8 +1214,8 @@ fn scan_sql_fragment(
                         let in_end = skip_balanced(&toks, k + 2, b'(', b')');
                         let mut variants = Vec::new();
                         let mut seen = BTreeSet::new();
-                        for j in (k + 3)..in_end.saturating_sub(1) {
-                            if let StructTokKind::Str(s) = &toks[j].kind {
+                        for tok in &toks[(k + 3)..in_end.saturating_sub(1)] {
+                            if let StructTokKind::Str(s) = &tok.kind {
                                 let v = s.to_string();
                                 if !v.is_empty() && seen.insert(v.clone()) {
                                     variants.push(v);
@@ -1556,7 +1552,7 @@ impl ConstTable {
                             };
                             if let Some(v) = val_opt {
                                 // Ensure the property value ends cleanly at `,`, `}`, or newline
-                                let end_ok = toks.get(i + 3).map_or(true, |t| {
+                                let end_ok = toks.get(i + 3).is_none_or(|t| {
                                     matches!(t.kind, StructTokKind::Punct(b',' | b'}' | b';'))
                                         || t.line > toks[i + 2].line
                                 });
@@ -2679,10 +2675,8 @@ fn extract_rust_async_races(
                                 )
                             {
                                 side_effects.insert(id.to_string());
-                            } else if id == "select" && is_punct(toks, k + 1, b'!') {
-                                has_cancel = true;
-                            } else if matches!(id, "abort" | "cancel")
-                                && is_punct(toks, k + 1, b'(')
+                            } else if (id == "select" && is_punct(toks, k + 1, b'!'))
+                                || (matches!(id, "abort" | "cancel") && is_punct(toks, k + 1, b'('))
                             {
                                 has_cancel = true;
                             }
@@ -3567,7 +3561,7 @@ fn count_hooks_in_tokens(toks: &[StructToken<'_>], start: usize, end: usize) -> 
     let limit = end.min(toks.len());
     for i in start..limit {
         if let Some(id) = as_ident(toks, i) {
-            if matches!(
+            if (matches!(
                 id,
                 "useState"
                     | "useReducer"
@@ -3576,12 +3570,10 @@ fn count_hooks_in_tokens(toks: &[StructToken<'_>], start: usize, end: usize) -> 
                     | "useRef"
                     | "useMemo"
                     | "useCallback"
-            ) && is_punct(toks, i + 1, b'(')
-            {
-                count += 1;
-            } else if i > start
-                && is_punct(toks, i - 1, b'@')
-                && matches!(id, "State" | "StateObject" | "ObservedObject")
+            ) && is_punct(toks, i + 1, b'('))
+                || (i > start
+                    && is_punct(toks, i - 1, b'@')
+                    && matches!(id, "State" | "StateObject" | "ObservedObject"))
             {
                 count += 1;
             }

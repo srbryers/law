@@ -98,10 +98,12 @@ fn has_files_with_ext(base: &Path, sub: &str, exts: &[&str], recursive: bool) ->
         if p.is_dir() {
             if recursive {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !name.starts_with('.') && name != "node_modules" && name != "target" {
-                    if has_files_with_ext(&p, "", exts, true) {
-                        return true;
-                    }
+                if !name.starts_with('.')
+                    && name != "node_modules"
+                    && name != "target"
+                    && has_files_with_ext(&p, "", exts, true)
+                {
+                    return true;
                 }
             }
         } else if p.is_file() {
@@ -132,10 +134,12 @@ fn has_any_file(base: &Path, sub: &str, recursive: bool) -> bool {
         if p.is_dir() {
             if recursive {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !name.starts_with('.') && name != "node_modules" && name != "target" {
-                    if has_any_file(&p, "", true) {
-                        return true;
-                    }
+                if !name.starts_with('.')
+                    && name != "node_modules"
+                    && name != "target"
+                    && has_any_file(&p, "", true)
+                {
+                    return true;
                 }
             }
         } else if p.is_file() {

@@ -43,19 +43,19 @@ fn flags(a: &str, b: &str, sub: bool) -> (String, String, String, String) {
     let n = format!("(bvslt {v} {})", bv(0, 64));
     let z = format!("(= {v} {})", bv(0, 64));
     let c = if sub {
-        crate::json::s2("bvuge", &a, &b)
+        crate::json::s2("bvuge", a, b)
     } else {
-        crate::json::s2("bvult", &v, &a)
+        crate::json::s2("bvult", &v, a)
     };
     let ov = format!("(distinct {wide} {})", extend(&v, 1, true));
     (n, z, c, ov)
 }
 
 fn compare(a: &str, b: &str) -> (String, String, String, String) {
-    let lt = crate::json::s2("fp.lt", &a, &b);
+    let lt = crate::json::s2("fp.lt", a, b);
     (
         lt.clone(),
-        crate::json::s2("fp.eq", &a, &b),
+        crate::json::s2("fp.eq", a, b),
         neg(&lt),
         format!("(or (fp.isNaN {a}) (fp.isNaN {b}))"),
     )
@@ -122,6 +122,8 @@ enum ExitAction {
     Return,
 }
 
+type LoopWalkOut = (Vec<(ExitAction, LoopState)>, BTreeSet<usize>);
+
 fn walk(
     words: &[u32],
     start: usize,
@@ -129,7 +131,7 @@ fn walk(
     initial: LoopState,
     operands: &[&str],
     defs: &mut Vec<String>,
-) -> Result<(Vec<(ExitAction, LoopState)>, BTreeSet<usize>), String> {
+) -> Result<LoopWalkOut, String> {
     let mut todo: Vec<(usize, LoopState, BTreeSet<usize>)> =
         vec![(start, initial, BTreeSet::new())];
     let mut exits: Vec<(ExitAction, LoopState)> = Vec::new();
@@ -178,7 +180,7 @@ fn walk(
             };
         let putd =
             |s: &mut LoopState, defs: &mut Vec<String>, r: u32, v: String| -> Result<(), String> {
-                if r >= 8 && r < 16 {
+                if (8..16).contains(&r) {
                     return Err("preserved FP register".into());
                 }
                 let b = bind_def(defs, v, FP);
@@ -549,13 +551,13 @@ fn build_obligations(words: &[u32], kind: &str) -> Result<ProofBundle, String> {
             let got =
                 s.x.get(r)
                     .ok_or_else(|| format!("missing x{r} in invariant"))?;
-            terms.push(crate::json::s2("=", &got, &v));
+            terms.push(crate::json::s2("=", got, v));
         }
         for (r, v) in &rf.d {
             let got =
                 s.d.get(r)
                     .ok_or_else(|| format!("missing d{r} in invariant"))?;
-            terms.push(crate::json::s2("=", &got, &v));
+            terms.push(crate::json::s2("=", got, v));
         }
         Ok(format!("(and {})", terms.join(" ")))
     };
@@ -785,7 +787,7 @@ fn build_obligations(words: &[u32], kind: &str) -> Result<ProofBundle, String> {
             proof.push((
                 format!("{phase} {j} permission"),
                 guard.clone(),
-                crate::json::s2("=", &has_write, &write_perm),
+                crate::json::s2("=", has_write, &write_perm),
             ));
             if s.writes.len() > 1 {
                 return Err("multiple stores".into());

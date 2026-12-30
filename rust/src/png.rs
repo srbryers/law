@@ -29,7 +29,7 @@ impl RgbImage {
         let mut min_v = 1.0f64;
         let mut max_v = 0.0f64;
         let px_count = (self.width as usize) * (self.height as usize);
-        for chunk in self.rgb.chunks_exact(3) {
+        for chunk in self.rgb.as_chunks::<3>().0 {
             let r = chunk[0] as f64 / 255.0;
             let g = chunk[1] as f64 / 255.0;
             let b = chunk[2] as f64 / 255.0;
@@ -112,10 +112,10 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
                 saw_ihdr = true;
             }
             b"PLTE" => {
-                if len % 3 != 0 {
+                if !len.is_multiple_of(3) {
                     return Err("invalid PLTE chunk".into());
                 }
-                for c in payload.chunks_exact(3) {
+                for c in payload.as_chunks::<3>().0 {
                     palette.push([c[0], c[1], c[2]]);
                 }
             }
@@ -220,12 +220,12 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
                 }
             }
             4 => {
-                for px in cur.chunks_exact(2) {
+                for px in cur.as_chunks::<2>().0 {
                     rgb.extend_from_slice(&[px[0], px[0], px[0]]);
                 }
             }
             6 => {
-                for px in cur.chunks_exact(4) {
+                for px in cur.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&[px[0], px[1], px[2]]);
                 }
             }
@@ -263,7 +263,7 @@ fn inflate_zlib(z: &[u8]) -> Result<Vec<u8>, String> {
     if (cmf & 0x0f) != 8 {
         return Err("unsupported zlib compression method".into());
     }
-    if (((cmf as u16) << 8) | (flg as u16)) % 31 != 0 {
+    if !(((cmf as u16) << 8) | (flg as u16)).is_multiple_of(31) {
         return Err("invalid zlib header checksum".into());
     }
     if (flg & 0x20) != 0 {
@@ -431,18 +431,10 @@ fn inflate_deflate(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let fixed_lit = {
         let mut l = [0u8; 288];
-        for i in 0..=143 {
-            l[i] = 8;
-        }
-        for i in 144..=255 {
-            l[i] = 9;
-        }
-        for i in 256..=279 {
-            l[i] = 7;
-        }
-        for i in 280..=287 {
-            l[i] = 8;
-        }
+        l[0..=143].fill(8);
+        l[144..=255].fill(9);
+        l[256..=279].fill(7);
+        l[280..=287].fill(8);
         HuffTable::build(&l)?
     };
     let fixed_dist = HuffTable::build(&[5u8; 32])?;
@@ -485,15 +477,11 @@ fn inflate_deflate(data: &[u8]) -> Result<Vec<u8>, String> {
                         }
                         17 => {
                             let rep = br.read_bits(3)? as usize + 3;
-                            for _ in 0..rep {
-                                lens.push(0);
-                            }
+                            lens.resize(lens.len() + rep, 0);
                         }
                         18 => {
                             let rep = br.read_bits(7)? as usize + 11;
-                            for _ in 0..rep {
-                                lens.push(0);
-                            }
+                            lens.resize(lens.len() + rep, 0);
                         }
                         _ => return Err("invalid code-length symbol".into()),
                     }

@@ -641,7 +641,7 @@ impl CallsContract {
                 let (Some(gb), Some(yf), Some(nf)) = (g.as_bool(), y.as_f64(), n.as_f64()) else {
                     return Err("conditional call types".into());
                 };
-                Ok(SymVal::F64(crate::json::s3("ite", &gb, &yf, &nf)))
+                Ok(SymVal::F64(crate::json::s3("ite", gb, yf, nf)))
             }
             CallsExpr::Call(name, args) if name == "invalid" && args.is_empty() => {
                 Ok(SymVal::F64(NAN_FP.into()))
@@ -689,7 +689,7 @@ impl CallsContract {
                 let (Some(af), Some(bf)) = (a.as_f64(), b.as_f64()) else {
                     return Err("bad comparison".into());
                 };
-                Ok(SymVal::Bool(crate::json::s2("fp.lt", &af, &bf)))
+                Ok(SymVal::Bool(crate::json::s2("fp.lt", af, bf)))
             }
             CallsExpr::And(xs) => {
                 let mut terms = Vec::with_capacity(xs.len());
@@ -868,7 +868,9 @@ impl CallsContract {
     }
 }
 
-fn layout(words: &[u32]) -> Result<(usize, std::ops::Range<u32>, &'static [u32], usize), String> {
+type FrameLayout = (usize, std::ops::Range<u32>, &'static [u32], usize);
+
+fn layout(words: &[u32]) -> Result<FrameLayout, String> {
     if words.starts_with(&[0x6DBD_2BEB, 0x6D01_23E9, 0xA902_7BFD, 0x9100_83FD]) {
         return Ok((4, 8..12, &[0xA942_7BFD, 0x6D41_23E9, 0x6CC3_2BEB], 48));
     }
@@ -908,26 +910,29 @@ fn bind_call_def(defs: &mut Vec<String>, val: String, ty: &str) -> String {
     k
 }
 
+type SymbolicWalkOut = (Vec<String>, Vec<(String, SymVal, Vec<String>)>);
+type SymbolicStackEntry = (
+    usize,
+    crate::json::Regs<String>,
+    crate::json::Regs<SymX>,
+    bool,
+    Vec<String>,
+    String,
+);
+
 fn walk_symbolic(
     law: &CallsContract,
     words: &[u32],
     offset: usize,
     targets: &crate::json::SmallMap<usize, String>,
-) -> Result<(Vec<String>, Vec<(String, SymVal, Vec<String>)>), WalkErr> {
+) -> Result<SymbolicWalkOut, WalkErr> {
     let (start, saved, restore, _) = layout(words)?;
     let mut init_d: crate::json::Regs<String> = crate::json::Regs::new();
     for i in 0..law.inputs.len() {
         init_d.insert(i as u32, format!("a{i}"));
     }
     let mut defs: Vec<String> = Vec::new();
-    let mut stack: Vec<(
-        usize,
-        crate::json::Regs<String>,
-        crate::json::Regs<SymX>,
-        bool,
-        Vec<String>,
-        String,
-    )> = vec![(
+    let mut stack: Vec<SymbolicStackEntry> = vec![(
         start,
         init_d,
         crate::json::Regs::new(),
@@ -1123,7 +1128,7 @@ fn walk_symbolic(
                 let b = d.get(&rm).ok_or(WalkErr::MissingReg)?;
                 less = Some(bind_call_def(
                     &mut defs,
-                    crate::json::s2("fp.lt", &a, &b),
+                    crate::json::s2("fp.lt", a, b),
                     "Bool",
                 ));
             } else if op_ffe0 == 0x1A9F_57E0 {

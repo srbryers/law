@@ -41,9 +41,9 @@ fn bv_flags(a: &str, b: &str, width: usize, sub: bool) -> (String, String, Strin
     let n = format!("(bvslt {v} {})", bv(0, width));
     let z = format!("(= {v} {})", bv(0, width));
     let c = if sub {
-        crate::json::s2("bvuge", &a, &b)
+        crate::json::s2("bvuge", a, b)
     } else {
-        crate::json::s2("bvult", &v, &a)
+        crate::json::s2("bvult", &v, a)
     };
     let wide = format!("({op} {} {})", extend(a, 1, true), extend(b, 1, true));
     let ov = format!("(distinct {wide} {})", extend(&v, 1, true));
@@ -51,10 +51,10 @@ fn bv_flags(a: &str, b: &str, width: usize, sub: bool) -> (String, String, Strin
 }
 
 fn fp_compare_flags(a: &str, b: &str) -> (String, String, String, String) {
-    let lt = crate::json::s2("fp.lt", &a, &b);
+    let lt = crate::json::s2("fp.lt", a, b);
     (
         lt.clone(),
-        crate::json::s2("fp.eq", &a, &b),
+        crate::json::s2("fp.eq", a, b),
         neg(&lt),
         format!("(or (fp.isNaN {a}) (fp.isNaN {b}))"),
     )
@@ -594,7 +594,7 @@ fn eval_dec_concrete(e: &DExpr, env: &crate::json::SmallMap<String, DVal>) -> Re
         },
         DExpr::Rem(a, b) => match (eval_dec_concrete(a, env)?, eval_dec_concrete(b, env)?) {
             (DVal::I64(x), DVal::I64(y)) => {
-                let q = if y == 0 { 0 } else { x / y };
+                let q = x.checked_div(y).unwrap_or(0);
                 Ok(DVal::I64(x.wrapping_sub(q.wrapping_mul(y))))
             }
             _ => Err("rem".into()),
@@ -929,18 +929,17 @@ impl PolicyContract {
 }
 
 type Flags = (String, String, String, String);
+type PolicyTranslation = (Vec<String>, Vec<(String, String)>, BTreeSet<(usize, u32)>);
+type PolicyTodoEntry = (
+    usize,
+    crate::json::Regs<String>,
+    crate::json::Regs<String>,
+    Option<Flags>,
+    String,
+);
 
-fn translate_policy(
-    law: &PolicyContract,
-    words: &[u32],
-) -> Result<(Vec<String>, Vec<(String, String)>, BTreeSet<(usize, u32)>), String> {
-    let mut todo: Vec<(
-        usize,
-        crate::json::Regs<String>,
-        crate::json::Regs<String>,
-        Option<Flags>,
-        String,
-    )> = vec![(
+fn translate_policy(law: &PolicyContract, words: &[u32]) -> Result<PolicyTranslation, String> {
+    let mut todo: Vec<PolicyTodoEntry> = vec![(
         0,
         law.x_regs.clone(),
         law.d_regs.clone(),
@@ -1130,7 +1129,7 @@ fn translate_policy(
             let v = format!("(bvor {} {})", read_x(rn, &x)?, read_x(rm, &x)?);
             x.insert(rd, bind(v, "(_ BitVec 64)"));
         } else if matches!(w & 0x7F80_0000, 0x5280_0000 | 0x7280_0000 | 0x1280_0000) {
-            let shift = (((w >> 21) & 3) * 16) as u32;
+            let shift = ((w >> 21) & 3) * 16;
             let width = if (w >> 31) != 0 { 64 } else { 32 };
             if shift >= width {
                 return Err("move shift".into());
@@ -1183,18 +1182,18 @@ fn translate_policy(
             );
             x.insert(rd, bind(v, "(_ BitVec 64)"));
         } else if (w & 0xFFFF_FFE0) == 0x6F00_E400 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             d.insert(rd, fp_lit(0));
         } else if op_fffc == 0x9E67_0000 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let v = format!("((_ to_fp 11 53) {})", read_x(rn, &x)?);
             d.insert(rd, bind(v, FP));
         } else if (w & 0xFFE0_1FE0) == 0x1E60_1000 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let m = ((w >> 13) & 255) as u64;
@@ -1234,7 +1233,7 @@ fn translate_policy(
                 ),
             ));
         } else if (w & 0xFFE0_0C00) == 0x1E60_0C00 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let test = condition((w >> 12) & 15, f.as_ref())?;
@@ -1242,7 +1241,7 @@ fn translate_policy(
             d.insert(rd, bind(v, FP));
             flips.insert((pc, 4096));
         } else if matches!(op, 0x1E60_0800 | 0x1E60_1800 | 0x1E60_2800 | 0x1E60_3800) {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let sym = match (w >> 12) & 3 {
@@ -1255,13 +1254,13 @@ fn translate_policy(
             d.insert(rd, bind(v, FP));
             flips.insert((pc, 4096));
         } else if op_fffc == 0x1E60_C000 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let v = format!("(fp.abs {})", read_d(rn, &d)?);
             d.insert(rd, bind(v, FP));
         } else if op == 0x7EE0_D400 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let v = format!(

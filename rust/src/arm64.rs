@@ -97,7 +97,7 @@ pub fn extract_function_opts(
     for _ in 0..ncmds {
         let cmd = read_u32(image, pos)?;
         let n = read_u32(image, pos + 4)? as usize;
-        if n < 8 || n % 8 != 0 || pos + n > 32 + size {
+        if n < 8 || !n.is_multiple_of(8) || pos + n > 32 + size {
             return Err("invalid load command".into());
         }
         if cmd == 0x32 {
@@ -274,7 +274,7 @@ pub fn extract_function_opts(
             if start < addr
                 || start + delta > addr + length
                 || start % 4 != 0
-                || delta % 4 != 0
+                || !delta.is_multiple_of(4)
                 || (delta as usize) > max_size
             {
                 return Err("invalid function extent".into());
@@ -292,11 +292,13 @@ pub fn extract_function_opts(
 }
 
 pub fn instructions(body: &[u8]) -> Result<Vec<u32>, String> {
-    if body.len() % 4 != 0 {
+    if !body.len().is_multiple_of(4) {
         return Err("misaligned instruction buffer".into());
     }
     let mut words: Vec<u32> = body
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     while words.last() == Some(&0) {
@@ -338,11 +340,11 @@ pub fn extend(v: &str, amount: usize, signed: bool) -> String {
 }
 
 pub fn neg(x: &str) -> String {
-    crate::json::s1("not", &x)
+    crate::json::s1("not", x)
 }
 
 pub fn choose(test: &str, a: &str, b: &str) -> String {
-    crate::json::s3("ite", &test, &a, &b)
+    crate::json::s3("ite", test, a, b)
 }
 
 type Flags = (String, String, String, String);
@@ -353,9 +355,9 @@ fn calc_flags(a: &str, b: &str, sub: bool) -> (String, Flags) {
     let n = format!("(bvslt {value} {})", bv(0, 64));
     let z = format!("(= {value} {})", bv(0, 64));
     let c = if sub {
-        crate::json::s2("bvuge", &a, &b)
+        crate::json::s2("bvuge", a, b)
     } else {
-        crate::json::s2("bvult", &value, &a)
+        crate::json::s2("bvult", &value, a)
     };
     let wide = format!("({op} {} {})", extend(a, 1, true), extend(b, 1, true));
     let v = format!("(distinct {wide} {})", extend(&value, 1, true));
@@ -369,7 +371,7 @@ pub fn condition(cc: u32, flags: Option<&Flags>) -> Result<String, String> {
     if cc >= 14 {
         return Err("unsupported condition or undefined flags".into());
     }
-    let ge = crate::json::s2("=", &n, &v);
+    let ge = crate::json::s2("=", n, v);
     let base = match cc / 2 {
         0 => z.clone(),
         1 => c.clone(),
@@ -383,10 +385,9 @@ pub fn condition(cc: u32, flags: Option<&Flags>) -> Result<String, String> {
     Ok(if (cc & 1) != 0 { neg(&base) } else { base })
 }
 
-pub fn translate_int(
-    words: &[u32],
-    inputs: &[String],
-) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+type TranslatedInt = (Vec<String>, Vec<(String, String)>);
+
+pub fn translate_int(words: &[u32], inputs: &[String]) -> Result<TranslatedInt, String> {
     let mut init_regs: crate::json::Regs<String> = crate::json::Regs::new();
     for (i, inp) in inputs.iter().enumerate() {
         init_regs.insert(i as u32, inp.clone());
@@ -559,7 +560,7 @@ pub fn translate_int(
             }
         } else if matches!(ins & 0x7F80_0000, 0x1280_0000 | 0x5280_0000 | 0x7280_0000) {
             let width = if (ins >> 31) != 0 { 64 } else { 32 };
-            let shift = (((ins >> 21) & 3) * 16) as u32;
+            let shift = ((ins >> 21) & 3) * 16;
             if shift >= width {
                 return Err("reserved wide move".into());
             }

@@ -500,8 +500,8 @@ fn main() {
     }
 
     // 2. Native Rust machine-code proofs (100% standalone, zero Python!)
-    let machine_fn: Option<fn(&Path, &Path, &Path) -> Result<Json, String>> = if is_fp_abi(&source)
-    {
+    type MachineVerifier = fn(&Path, &Path, &Path) -> Result<Json, String>;
+    let machine_fn: Option<MachineVerifier> = if is_fp_abi(&source) {
         Some(fp::verify)
     } else if is_schedule_abi(&source) {
         Some(grid::verify)

@@ -26,9 +26,9 @@ fn calc_flags(a: &str, b: &str, sub: bool) -> (String, String, String, String) {
     let n = format!("(bvslt {v} {})", bv(0, 64));
     let z = format!("(= {v} {})", bv(0, 64));
     let c = if sub {
-        crate::json::s2("bvuge", &a, &b)
+        crate::json::s2("bvuge", a, b)
     } else {
-        crate::json::s2("bvult", &v, &a)
+        crate::json::s2("bvult", &v, a)
     };
     let wide = format!("({op} {} {})", extend(a, 1, true), extend(b, 1, true));
     let ov = format!("(distinct {wide} {})", extend(&v, 1, true));
@@ -250,7 +250,7 @@ fn prove_schedule(
         }
         if matches!(w & 0x7F80_0000, 0x1280_0000 | 0x5280_0000 | 0x7280_0000) {
             let width = if (w >> 31) != 0 { 64 } else { 32 };
-            let shift = (((w >> 21) & 3) * 16) as u32;
+            let shift = ((w >> 21) & 3) * 16;
             if shift >= width {
                 return Err("move shift".into());
             }
@@ -310,7 +310,7 @@ fn prove_schedule(
             g = bind(format!("(and {g} {})", neg(&test)), "Bool");
         } else if (w & 0xFFFF_FC00) == 0x4E08_0C00 {
             // DUP.2D
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved vector".into());
             }
             let a = x
@@ -343,11 +343,11 @@ fn prove_schedule(
             if constants.len() != 1
                 || p < constants[0].lo
                 || p + 16 > constants[0].hi
-                || p % 16 != 0
+                || !p.is_multiple_of(16)
             {
                 return Err("literal bounds".into());
             }
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved vector".into());
             }
             reads.insert(p);
@@ -359,7 +359,7 @@ fn prove_schedule(
             q.insert(rd, (bv(lo, 64), bv(hi, 64)));
         } else if op_e0fc == 0x4EE0_8400 {
             // ADD.2D
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved vector".into());
             }
             let (a0, a1) = q
