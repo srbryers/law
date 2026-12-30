@@ -19,7 +19,8 @@ pub struct RgbImage {
 
 impl RgbImage {
     pub fn load_png(path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(path).map_err(|e| format!("cannot read PNG {}: {e}", path.display()))?;
+        let bytes =
+            fs::read(path).map_err(|e| format!("cannot read PNG {}: {e}", path.display()))?;
         decode_png(&bytes).map_err(|e| format!("PNG {}: {e}", path.display()))
     }
 
@@ -28,7 +29,7 @@ impl RgbImage {
         let mut min_v = 1.0f64;
         let mut max_v = 0.0f64;
         let px_count = (self.width as usize) * (self.height as usize);
-        for chunk in self.rgb.chunks_exact(3) {
+        for chunk in self.rgb.as_chunks::<3>().0 {
             let r = chunk[0] as f64 / 255.0;
             let g = chunk[1] as f64 / 255.0;
             let b = chunk[2] as f64 / 255.0;
@@ -41,7 +42,11 @@ impl RgbImage {
                 max_v = y;
             }
         }
-        let mean = if px_count > 0 { sum / px_count as f64 } else { 0.0 };
+        let mean = if px_count > 0 {
+            sum / px_count as f64
+        } else {
+            0.0
+        };
         (mean, min_v, max_v)
     }
 
@@ -81,7 +86,8 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
     let mut idat = Vec::new();
 
     while pos + 12 <= data.len() {
-        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let ctype = &data[pos + 4..pos + 8];
         pos += 8;
         if pos + len + 4 > data.len() {
@@ -106,10 +112,10 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
                 saw_ihdr = true;
             }
             b"PLTE" => {
-                if len % 3 != 0 {
+                if !len.is_multiple_of(3) {
                     return Err("invalid PLTE chunk".into());
                 }
-                for c in payload.chunks_exact(3) {
+                for c in payload.as_chunks::<3>().0 {
                     palette.push([c[0], c[1], c[2]]);
                 }
             }
@@ -125,11 +131,16 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
     if !saw_ihdr || !saw_iend || width == 0 || height == 0 {
         return Err("missing IHDR/IEND or zero dimensions".into());
     }
-    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || (width as usize) * (height as usize) > MAX_RAW_PIXELS {
+    if width > MAX_IMAGE_DIM
+        || height > MAX_IMAGE_DIM
+        || (width as usize) * (height as usize) > MAX_RAW_PIXELS
+    {
         return Err(format!("PNG dimensions exceed limit ({width}x{height})"));
     }
     if bit_depth != 8 {
-        return Err(format!("unsupported PNG bit depth {bit_depth} (only 8-bit supported)"));
+        return Err(format!(
+            "unsupported PNG bit depth {bit_depth} (only 8-bit supported)"
+        ));
     }
     if interlace != 0 {
         return Err("interlaced Adam7 PNGs are not supported".into());
@@ -147,7 +158,11 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
     let stride = (width as usize) * bpp;
     let expected = (height as usize) * (stride + 1);
     if raw.len() < expected {
-        return Err(format!("decompressed IDAT too short ({} < {})", raw.len(), expected));
+        return Err(format!(
+            "decompressed IDAT too short ({} < {})",
+            raw.len(),
+            expected
+        ));
     }
 
     let mut prev = vec![0u8; stride];
@@ -205,12 +220,12 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
                 }
             }
             4 => {
-                for px in cur.chunks_exact(2) {
+                for px in cur.as_chunks::<2>().0 {
                     rgb.extend_from_slice(&[px[0], px[0], px[0]]);
                 }
             }
             6 => {
-                for px in cur.chunks_exact(4) {
+                for px in cur.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&[px[0], px[1], px[2]]);
                 }
             }
@@ -248,7 +263,7 @@ fn inflate_zlib(z: &[u8]) -> Result<Vec<u8>, String> {
     if (cmf & 0x0f) != 8 {
         return Err("unsupported zlib compression method".into());
     }
-    if (((cmf as u16) << 8) | (flg as u16)) % 31 != 0 {
+    if !(((cmf as u16) << 8) | (flg as u16)).is_multiple_of(31) {
         return Err("invalid zlib header checksum".into());
     }
     if (flg & 0x20) != 0 {
@@ -393,8 +408,8 @@ fn reverse_bits(mut v: u32, bits: usize) -> u32 {
 }
 
 const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LEN_EXTRA: [u32; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -416,18 +431,10 @@ fn inflate_deflate(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let fixed_lit = {
         let mut l = [0u8; 288];
-        for i in 0..=143 {
-            l[i] = 8;
-        }
-        for i in 144..=255 {
-            l[i] = 9;
-        }
-        for i in 256..=279 {
-            l[i] = 7;
-        }
-        for i in 280..=287 {
-            l[i] = 8;
-        }
+        l[0..=143].fill(8);
+        l[144..=255].fill(9);
+        l[256..=279].fill(7);
+        l[280..=287].fill(8);
         HuffTable::build(&l)?
     };
     let fixed_dist = HuffTable::build(&[5u8; 32])?;
@@ -470,15 +477,11 @@ fn inflate_deflate(data: &[u8]) -> Result<Vec<u8>, String> {
                         }
                         17 => {
                             let rep = br.read_bits(3)? as usize + 3;
-                            for _ in 0..rep {
-                                lens.push(0);
-                            }
+                            lens.resize(lens.len() + rep, 0);
                         }
                         18 => {
                             let rep = br.read_bits(7)? as usize + 11;
-                            for _ in 0..rep {
-                                lens.push(0);
-                            }
+                            lens.resize(lens.len() + rep, 0);
                         }
                         _ => return Err("invalid code-length symbol".into()),
                     }
@@ -606,7 +609,9 @@ mod tests {
         let (mean_b, min_b, max_b) = black.luma_stats();
         let (mean_w, min_w, max_w) = white.luma_stats();
         assert!((mean_b - 0.0).abs() < 1e-9 && min_b == 0.0 && max_b == 0.0);
-        assert!((mean_w - 1.0).abs() < 1e-9 && (min_w - 1.0).abs() < 1e-9 && (max_w - 1.0).abs() < 1e-9);
+        assert!(
+            (mean_w - 1.0).abs() < 1e-9 && (min_w - 1.0).abs() < 1e-9 && (max_w - 1.0).abs() < 1e-9
+        );
         assert!((black.pixel_rmse(&white).unwrap() - 1.0).abs() < 1e-9);
         assert!((black.pixel_rmse(&black).unwrap() - 0.0).abs() < 1e-9);
     }

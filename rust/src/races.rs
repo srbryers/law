@@ -138,7 +138,12 @@ impl RaceEvalResult {
 // Exact-rational SMT helpers using `fast_smt.rs`
 // ---------------------------------------------------------------------------
 
-fn build_lower_bound_expr(var_name: &str, op: CmpOp, val: f64, raw: &str) -> (Expr, BTreeMap<String, Kind>) {
+fn build_lower_bound_expr(
+    var_name: &str,
+    op: CmpOp,
+    val: f64,
+    raw: &str,
+) -> (Expr, BTreeMap<String, Kind>) {
     let vars = BTreeMap::from([(var_name.to_string(), Kind::Num)]);
     let expr = Expr::And(vec![
         Expr::Cmp(
@@ -513,9 +518,8 @@ pub fn evaluate_race_rule(
             if rm.race_kind == "timer_fallback" {
                 timer_fallback_count += 1;
                 if let Some(ms) = rm.timeout_ms {
-                    min_observed_fallback_ms = Some(
-                        min_observed_fallback_ms.map_or(ms, |prev| prev.min(ms)),
-                    );
+                    min_observed_fallback_ms =
+                        Some(min_observed_fallback_ms.map_or(ms, |prev| prev.min(ms)));
                 }
 
                 if let Some((op, b_val, ref b_raw)) = spec.min_fallback_ms {
@@ -713,6 +717,7 @@ pub fn run_static_self_test(key: &str, spec: &RaceSpec) -> Result<(), String> {
                     side_effects: vec!["postMessage".into()],
                 }),
                 bridge: None,
+                metrics: None,
             },
         );
         let synth_uni = ExtractedUniverse::from_entities(
@@ -751,6 +756,7 @@ pub fn run_static_self_test(key: &str, spec: &RaceSpec) -> Result<(), String> {
                         side_effects: vec!["postMessage".into()],
                     }),
                     bridge: None,
+                    metrics: None,
                 },
             );
             let synth_uni = ExtractedUniverse::from_entities(
@@ -788,6 +794,7 @@ pub fn run_static_self_test(key: &str, spec: &RaceSpec) -> Result<(), String> {
                     side_effects: vec!["postMessage".into()],
                 }),
                 bridge: None,
+                metrics: None,
             },
         );
         let synth_uni = ExtractedUniverse::from_entities(
@@ -831,6 +838,7 @@ pub fn run_static_self_test(key: &str, spec: &RaceSpec) -> Result<(), String> {
                         side_effects: vec!["load".into()],
                     }),
                     bridge: None,
+                    metrics: None,
                 },
             );
         }
@@ -872,6 +880,7 @@ pub fn run_static_self_test(key: &str, spec: &RaceSpec) -> Result<(), String> {
                         has_native_fence: false,
                         native_async_op: false,
                     }),
+                    metrics: None,
                 },
             );
         }
@@ -923,6 +932,7 @@ pub fn run_live_injection_falsification(
                         has_native_fence: false,
                         native_async_op: true,
                     }),
+                    metrics: None,
                 },
             );
         }
@@ -948,6 +958,7 @@ pub fn run_live_injection_falsification(
                         side_effects: vec!["postMessage".into()],
                     }),
                     bridge: None,
+                    metrics: None,
                 },
             );
         }
@@ -983,11 +994,7 @@ pub fn compute_race_probe(
             let u = universes
                 .get(inner)
                 .ok_or_else(|| format!("missing extracted universe {inner:?}"))?;
-            let count = u
-                .entities
-                .values()
-                .filter(|s| s.race.is_some())
-                .count();
+            let count = u.entities.values().filter(|s| s.race.is_some()).count();
             Ok(Some(count as f64))
         }
         "unfenced_race_count" => {
@@ -1085,8 +1092,8 @@ mod tests {
     }
 
     #[test]
-    fn catches_mahi_650ms_fallback_and_passes_4500ms_with_pagehide_cancel() {
-        let tmp = make_temp_dir("mahi_650_vs_4500");
+    fn catches_650ms_fallback_and_passes_4500ms_with_pagehide_cancel() {
+        let tmp = make_temp_dir("reload_650_vs_4500");
         let repo = tmp.join("repo");
         fs::create_dir_all(repo.join("ui")).unwrap();
 
@@ -1109,7 +1116,7 @@ race reload_fallback on ui_races {
         )
         .unwrap();
 
-        // Pre-fix Mahi bug: 650ms fallback racing webkit.messageHandlers.mahiReload.postMessage
+        // Pre-fix bug: 650ms fallback racing webkit.messageHandlers.appReload.postMessage
         fs::write(
             repo.join("ui/lazy-chunk.tsx"),
             r#"
@@ -1118,7 +1125,7 @@ export function hardReload(freshUrl: string) {
     window.location.replace(freshUrl);
   }, 650);
   try {
-    (window as any).webkit.messageHandlers.mahiReload.postMessage({ url: freshUrl });
+    (window as any).webkit.messageHandlers.appReload.postMessage({ url: freshUrl });
   } catch {
     window.clearTimeout(timer);
     window.location.replace(freshUrl);
@@ -1129,8 +1136,14 @@ export function hardReload(freshUrl: string) {
         .unwrap();
 
         let err = contract::verify(&contract_path, Some(&repo), None, None, false).unwrap_err();
-        assert!(err.contains("650ms"), "expected 650ms violation, got: {err}");
-        assert!(err.contains("pagehide"), "expected missing pagehide hook, got: {err}");
+        assert!(
+            err.contains("650ms"),
+            "expected 650ms violation, got: {err}"
+        );
+        assert!(
+            err.contains("pagehide"),
+            "expected missing pagehide hook, got: {err}"
+        );
 
         // Post-fix: 4500ms fallback + pagehide/beforeunload cancel + unloading guard
         fs::write(
@@ -1160,7 +1173,7 @@ export function hardReload(freshUrl: string) {
     if (pageUnloadingForReload) return;
     window.location.replace(freshUrl);
   }, 4_500);
-  (window as any).webkit.messageHandlers.mahiReload.postMessage({ url: freshUrl });
+  (window as any).webkit.messageHandlers.appReload.postMessage({ url: freshUrl });
 }
 "#,
         )
@@ -1195,10 +1208,8 @@ export function run(plan: any) {
   iosReloadHandler.postMessage({ url: '/' });
 }
 "#;
-        let ents = extract_async_races_from_sources(&[
-            ("ui/machine.ts", machine),
-            ("ui/lazy.tsx", lazy),
-        ]);
+        let ents =
+            extract_async_races_from_sources(&[("ui/machine.ts", machine), ("ui/lazy.tsx", lazy)]);
         let tf = ents
             .values()
             .find(|s| s.kind == "timer_fallback")
@@ -1234,7 +1245,7 @@ race native_reload_fence on ios_races {
 
         // Pre-fix Swift: completion handler loadFresh mutates webView.load without generation fence
         fs::write(
-            repo.join("ios/MahiWebView.swift"),
+            repo.join("ios/AppWebView.swift"),
             r#"
 func handleReload(webView: WKWebView, freshURL: URL) {
     let loadFresh: () -> Void = {
@@ -1258,7 +1269,7 @@ func handleReload(webView: WKWebView, freshURL: URL) {
 
         // Post-fix Swift: guarded by nativeReloadGeneration == expectedGeneration
         fs::write(
-            repo.join("ios/MahiWebView.swift"),
+            repo.join("ios/AppWebView.swift"),
             r#"
 func handleReload(webView: WKWebView, freshURL: URL) {
     self.nativeReloadGeneration &+= 1
@@ -1278,10 +1289,22 @@ func handleReload(webView: WKWebView, freshURL: URL) {
         .unwrap();
 
         let ok = contract::verify(&contract_path, Some(&repo), None, None, false).unwrap();
-        let obs = ok.as_obj().unwrap().get("obligations").unwrap().as_arr().unwrap();
-        assert!(obs.iter().any(|v| v.as_str() == Some("race native_reload_fence")));
-        assert!(obs.iter().any(|v| v.as_str() == Some("race_self_test native_reload_fence")));
-        assert!(obs.iter().any(|v| v.as_str() == Some("race_reject_live native_reload_fence")));
+        let obs = ok
+            .as_obj()
+            .unwrap()
+            .get("obligations")
+            .unwrap()
+            .as_arr()
+            .unwrap();
+        assert!(obs
+            .iter()
+            .any(|v| v.as_str() == Some("race native_reload_fence")));
+        assert!(obs
+            .iter()
+            .any(|v| v.as_str() == Some("race_self_test native_reload_fence")));
+        assert!(obs
+            .iter()
+            .any(|v| v.as_str() == Some("race_reject_live native_reload_fence")));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1324,7 +1347,10 @@ export function Panel({ id }: { id: string }) {
         .unwrap();
 
         let err = contract::verify(&contract_path, Some(&repo), None, None, false).unwrap_err();
-        assert!(err.contains("uncancelled_effect"), "expected uncancelled_effect error, got: {err}");
+        assert!(
+            err.contains("uncancelled_effect"),
+            "expected uncancelled_effect error, got: {err}"
+        );
 
         // Fixed: cancelled boolean + cleanup return
         fs::write(
@@ -1365,7 +1391,7 @@ export function Panel({ id }: { id: string }) {
     fn comment_and_string_immunity_while_catching_real_race_after_comment() {
         let safe_with_comments = r#"
 // setTimeout(() => location.replace('/'), 100);
-/* window.webkit.messageHandlers.mahiReload.postMessage({}); setTimeout(fn, 100); */
+/* window.webkit.messageHandlers.appReload.postMessage({}); setTimeout(fn, 100); */
 const doc = "setTimeout(() => location.reload(), 100); fetch('/x');";
 export function noop() {
   return doc;
@@ -1398,17 +1424,17 @@ export function trigger() {
     fn extracts_bridge_pairs_and_flags_orphaned_channels() {
         let ts = r#"
 export function sendReload(url: string) {
-  const iosReloadHandler = (window as any).webkit?.messageHandlers?.mahiReload;
+  const iosReloadHandler = (window as any).webkit?.messageHandlers?.appReload;
   setTimeout(() => location.replace(url), 4500);
   iosReloadHandler.postMessage({ url });
   (window as any).webkit.messageHandlers.ghostChannel.postMessage({ ok: true });
-  window.addEventListener('mahi-push-deeplink', () => {});
+  window.addEventListener('app-push-deeplink', () => {});
 }
 "#;
         let swift = r#"
 func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
     switch message.name {
-    case "mahiReload":
+    case "appReload":
         self.nativeReloadGeneration &+= 1
         let expectedGeneration = self.nativeReloadGeneration
         WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
@@ -1420,21 +1446,19 @@ func userContentController(_ controller: WKUserContentController, didReceive mes
     }
 }
 func sendDeepLink() {
-    let js = "window.dispatchEvent(new CustomEvent('mahi-push-deeplink', { detail: {} }));"
+    let js = "window.dispatchEvent(new CustomEvent('app-push-deeplink', { detail: {} }));"
     webView.evaluateJavaScript(js, completionHandler: nil)
 }
 "#;
-        let ents = extract_bridge_pairs_from_sources(&[
-            ("ui/lazy.tsx", ts),
-            ("ios/WebView.swift", swift),
-        ]);
+        let ents =
+            extract_bridge_pairs_from_sources(&[("ui/lazy.tsx", ts), ("ios/WebView.swift", swift)]);
 
         let reload = ents
             .get(&EntityKey {
                 rel_path: "bridge_pair".into(),
-                symbol: "mahiReload".into(),
+                symbol: "appReload".into(),
             })
-            .expect("expected bridge_pair::mahiReload");
+            .expect("expected bridge_pair::appReload");
         assert_eq!(reload.kind, "bridge_pair");
         let rm = reload.bridge.as_ref().unwrap();
         assert!(rm.has_emitter && rm.has_receiver);
@@ -1445,9 +1469,9 @@ func sendDeepLink() {
         let deeplink = ents
             .get(&EntityKey {
                 rel_path: "bridge_pair".into(),
-                symbol: "mahi-push-deeplink".into(),
+                symbol: "app-push-deeplink".into(),
             })
-            .expect("expected bridge_pair::mahi-push-deeplink");
+            .expect("expected bridge_pair::app-push-deeplink");
         assert_eq!(deeplink.kind, "bridge_pair");
 
         let ghost = ents
@@ -1507,7 +1531,8 @@ race guard on r {
 "#,
         )
         .unwrap();
-        let err1 = contract::verify(&weak_ms_path, None, None, Some(&base_path), false).unwrap_err();
+        let err1 =
+            contract::verify(&weak_ms_path, None, None, Some(&base_path), false).unwrap_err();
         assert!(err1.contains("weakened min_fallback_ms"), "got: {err1}");
 
         // 2. Raising max_unfenced from 1 -> 2 MUST FAIL
@@ -1528,7 +1553,8 @@ race guard on r {
 "#,
         )
         .unwrap();
-        let err2 = contract::verify(&weak_unf_path, None, None, Some(&base_path), false).unwrap_err();
+        let err2 =
+            contract::verify(&weak_unf_path, None, None, Some(&base_path), false).unwrap_err();
         assert!(err2.contains("loosened max_unfenced"), "got: {err2}");
 
         // 3. Dropping required cancel hook MUST FAIL
@@ -1549,7 +1575,8 @@ race guard on r {
 "#,
         )
         .unwrap();
-        let err3 = contract::verify(&drop_hook_path, None, None, Some(&base_path), false).unwrap_err();
+        let err3 =
+            contract::verify(&drop_hook_path, None, None, Some(&base_path), false).unwrap_err();
         assert!(err3.contains("beforeunload"), "got: {err3}");
 
         // 4. Adding a new allow exemption MUST FAIL
@@ -1571,7 +1598,8 @@ race guard on r {
 "#,
         )
         .unwrap();
-        let err4 = contract::verify(&add_allow_path, None, None, Some(&base_path), false).unwrap_err();
+        let err4 =
+            contract::verify(&add_allow_path, None, None, Some(&base_path), false).unwrap_err();
         assert!(err4.contains("added new allow"), "got: {err4}");
 
         // 5. Tightening min_fallback_ms 4500 -> 5000 and max_unfenced 1 -> 0 MUST PASS
@@ -1593,8 +1621,16 @@ race guard on r {
         )
         .unwrap();
         let ok = contract::verify(&stronger_path, None, None, Some(&base_path), false).unwrap();
-        let obs = ok.as_obj().unwrap().get("obligations").unwrap().as_arr().unwrap();
-        assert!(obs.iter().any(|v| v.as_str() == Some("monotonic_race guard (against:BaseV1)")));
+        let obs = ok
+            .as_obj()
+            .unwrap()
+            .get("obligations")
+            .unwrap()
+            .as_arr()
+            .unwrap();
+        assert!(obs
+            .iter()
+            .any(|v| v.as_str() == Some("monotonic_race guard (against:BaseV1)")));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1695,7 +1731,7 @@ window.addEventListener('pagehide', () => clearTimeout(timer));
 let timer: any = null;
 export function trigger() {
   timer = window.setTimeout(() => location.replace('/'), 4500);
-  (window as any).webkit.messageHandlers.mahiReload.postMessage({ url: '/' });
+  (window as any).webkit.messageHandlers.appReload.postMessage({ url: '/' });
 }
 "#,
         )
@@ -1704,7 +1740,7 @@ export function trigger() {
             repo.join("ios/Bridge.swift"),
             r#"
 func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
-    if message.name == "mahiReload" {
+    if message.name == "appReload" {
         self.reloadGeneration += 1
         let expectedGeneration = self.reloadGeneration
         WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
@@ -1819,7 +1855,11 @@ mod tests {
 }
 "#;
         let ents = extract_async_races_from_sources(&[("src/worker.rs", rs)]);
-        assert_eq!(ents.len(), 3, "expected 3 non-test race sites, got: {ents:?}");
+        assert_eq!(
+            ents.len(),
+            3,
+            "expected 3 non-test race sites, got: {ents:?}"
+        );
         let sleep_site = ents
             .values()
             .find(|s| s.kind == "timer_fallback")
@@ -1861,10 +1901,8 @@ export function loadDir(attemptId: number) {
   });
 }
 "#;
-        let ents = extract_async_races_from_sources(&[
-            ("ios/Retry.swift", swift),
-            ("ui/dir.ts", js),
-        ]);
+        let ents =
+            extract_async_races_from_sources(&[("ios/Retry.swift", swift), ("ui/dir.ts", js)]);
         let swift_timer = ents
             .iter()
             .find(|(k, s)| k.rel_path == "ios/Retry.swift" && s.kind == "timer_fallback")
@@ -1903,10 +1941,7 @@ pub fn handle_cef_bridge(name: &str, expected_epoch: u64) {
     eval_js("window.dispatchEvent(new CustomEvent('host-status', {}))");
 }
 "#;
-        let ents = extract_bridge_pairs_from_sources(&[
-            ("ui/host.ts", js),
-            ("src/cef.rs", rs),
-        ]);
+        let ents = extract_bridge_pairs_from_sources(&[("ui/host.ts", js), ("src/cef.rs", rs)]);
         let reload = ents
             .get(&EntityKey {
                 rel_path: "bridge_pair".into(),
@@ -1937,7 +1972,7 @@ window.addEventListener('pagehide', () => clearTimeout(t));
 let t: any = null;
 export function reload() {
   t = setTimeout(() => location.replace('/'), 4500);
-  webkit.messageHandlers.mahiReload.postMessage({});
+  webkit.messageHandlers.appReload.postMessage({});
 }
 "#,
         )
@@ -1992,4 +2027,3 @@ complete race_coverage on u
         let _ = fs::remove_dir_all(&tmp);
     }
 }
-

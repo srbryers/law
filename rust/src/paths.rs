@@ -43,19 +43,19 @@ fn flags(a: &str, b: &str, sub: bool) -> (String, String, String, String) {
     let n = format!("(bvslt {v} {})", bv(0, 64));
     let z = format!("(= {v} {})", bv(0, 64));
     let c = if sub {
-        crate::json::s2("bvuge", &a, &b)
+        crate::json::s2("bvuge", a, b)
     } else {
-        crate::json::s2("bvult", &v, &a)
+        crate::json::s2("bvult", &v, a)
     };
     let ov = format!("(distinct {wide} {})", extend(&v, 1, true));
     (n, z, c, ov)
 }
 
 fn compare(a: &str, b: &str) -> (String, String, String, String) {
-    let lt = crate::json::s2("fp.lt", &a, &b);
+    let lt = crate::json::s2("fp.lt", a, b);
     (
         lt.clone(),
-        crate::json::s2("fp.eq", &a, &b),
+        crate::json::s2("fp.eq", a, b),
         neg(&lt),
         format!("(or (fp.isNaN {a}) (fp.isNaN {b}))"),
     )
@@ -122,6 +122,8 @@ enum ExitAction {
     Return,
 }
 
+type LoopWalkOut = (Vec<(ExitAction, LoopState)>, BTreeSet<usize>);
+
 fn walk(
     words: &[u32],
     start: usize,
@@ -129,7 +131,7 @@ fn walk(
     initial: LoopState,
     operands: &[&str],
     defs: &mut Vec<String>,
-) -> Result<(Vec<(ExitAction, LoopState)>, BTreeSet<usize>), String> {
+) -> Result<LoopWalkOut, String> {
     let mut todo: Vec<(usize, LoopState, BTreeSet<usize>)> =
         vec![(start, initial, BTreeSet::new())];
     let mut exits: Vec<(ExitAction, LoopState)> = Vec::new();
@@ -167,23 +169,25 @@ fn walk(
                 .cloned()
                 .ok_or_else(|| format!("undefined register d{r}"))
         };
-        let put = |s: &mut LoopState, defs: &mut Vec<String>, r: u32, v: String| -> Result<(), String> {
-            if r > 17 {
-                return Err("reserved register".into());
-            }
-            let b = bind_def(defs, v, "(_ BitVec 64)");
-            s.x.insert(r, b);
-            Ok(())
-        };
-        let putd = |s: &mut LoopState, defs: &mut Vec<String>, r: u32, v: String| -> Result<(), String> {
-            if r >= 8 && r < 16 {
-                return Err("preserved FP register".into());
-            }
-            let b = bind_def(defs, v, FP);
-            s.d.insert(r, b);
-            s.q.remove(&r);
-            Ok(())
-        };
+        let put =
+            |s: &mut LoopState, defs: &mut Vec<String>, r: u32, v: String| -> Result<(), String> {
+                if r > 17 {
+                    return Err("reserved register".into());
+                }
+                let b = bind_def(defs, v, "(_ BitVec 64)");
+                s.x.insert(r, b);
+                Ok(())
+            };
+        let putd =
+            |s: &mut LoopState, defs: &mut Vec<String>, r: u32, v: String| -> Result<(), String> {
+                if (8..16).contains(&r) {
+                    return Err("preserved FP register".into());
+                }
+                let b = bind_def(defs, v, FP);
+                s.d.insert(r, b);
+                s.q.remove(&r);
+                Ok(())
+            };
         let do_read = |s: &mut LoopState, addr: String| -> Result<String, String> {
             if !s.writes.is_empty() {
                 return Err("load after store requires alias reasoning".into());
@@ -209,7 +213,11 @@ fn walk(
             continue;
         }
         if (w & 0xFF00_0000) == 0xB400_0000 {
-            let test = bind_def(defs, format!("(= {} {})", get_x(&s, rd)?, bv(0, 64)), "Bool");
+            let test = bind_def(
+                defs,
+                format!("(= {} {})", get_x(&s, rd)?, bv(0, 64)),
+                "Bool",
+            );
             let target = pc as i64 + signed((w >> 5) & 0x7FFFF, 19);
             if target < 0 {
                 return Err("uncut loop, fallthrough or path bound".into());
@@ -250,7 +258,11 @@ fn walk(
                 return Err("stack update".into());
             }
             if rd != 31 {
-                let op = if (w & 0x4000_0000) != 0 { "bvsub" } else { "bvadd" };
+                let op = if (w & 0x4000_0000) != 0 {
+                    "bvsub"
+                } else {
+                    "bvadd"
+                };
                 put(&mut s, defs, rd, format!("({op} {a} {b})"))?;
             }
         } else if matches!(op_e0fc, 0xEB00_0000 | 0xAB00_0000 | 0x8B00_1000) {
@@ -280,7 +292,12 @@ fn walk(
             put(&mut s, defs, rd, format!("(ite {c} {a} (bvneg {b}))"))?;
         } else if op_e00c == 0x1A80_0400 && rn == 31 && rm == 31 {
             let c = condition((w >> 12) & 15, s.flags.as_ref())?;
-            put(&mut s, defs, rd, format!("(ite {c} {} {})", bv(0, 64), bv(1, 64)))?;
+            put(
+                &mut s,
+                defs,
+                rd,
+                format!("(ite {c} {} {})", bv(0, 64), bv(1, 64)),
+            )?;
         } else if op_ffe0 == 0x6F00_E400 {
             putd(&mut s, defs, rd, fp_of(&bv(0, 64)))?;
         } else if op_ffe0 == 0x1E6E_1000 {
@@ -302,10 +319,26 @@ fn walk(
             let a = get_d(&s, rn)?;
             let b = get_d(&s, rm)?;
             let cmp = compare(&a, &b);
-            let f0 = format!("(ite {test} {} {})", cmp.0, if (rd & 8) != 0 { "true" } else { "false" });
-            let f1 = format!("(ite {test} {} {})", cmp.1, if (rd & 4) != 0 { "true" } else { "false" });
-            let f2 = format!("(ite {test} {} {})", cmp.2, if (rd & 2) != 0 { "true" } else { "false" });
-            let f3 = format!("(ite {test} {} {})", cmp.3, if (rd & 1) != 0 { "true" } else { "false" });
+            let f0 = format!(
+                "(ite {test} {} {})",
+                cmp.0,
+                if (rd & 8) != 0 { "true" } else { "false" }
+            );
+            let f1 = format!(
+                "(ite {test} {} {})",
+                cmp.1,
+                if (rd & 4) != 0 { "true" } else { "false" }
+            );
+            let f2 = format!(
+                "(ite {test} {} {})",
+                cmp.2,
+                if (rd & 2) != 0 { "true" } else { "false" }
+            );
+            let f3 = format!(
+                "(ite {test} {} {})",
+                cmp.3,
+                if (rd & 1) != 0 { "true" } else { "false" }
+            );
             s.flags = Some(bind_flags(defs, (f0, f1, f2, f3)));
         } else if matches!(
             op_e00c,
@@ -374,14 +407,16 @@ fn walk(
                 ),
                 "(_ BitVec 64)",
             );
-            let pair = s
-                .q
-                .get(&rd)
-                .cloned()
-                .ok_or_else(|| format!("undefined vector register q{rd}"))?;
+            let pair =
+                s.q.get(&rd)
+                    .cloned()
+                    .ok_or_else(|| format!("undefined vector register q{rd}"))?;
             s.writes.push((ptr, pair));
         } else {
-            return Err(format!("unsupported loop instruction {w:08x} at +{}", 4 * pc));
+            return Err(format!(
+                "unsupported loop instruction {w:08x} at +{}",
+                4 * pc
+            ));
         }
 
         todo.push((pc + 1, s, seen));
@@ -439,7 +474,8 @@ fn template_of(kind: &str) -> Result<Template, String> {
             minimum: 3,
             mode: "read",
             inputs_decl: "read (f64, f64)[]",
-            post_decl: "at least three ordered inclusive ranges from -inf to +inf with unit adjacency",
+            post_decl:
+                "at least three ordered inclusive ranges from -inf to +inf with unit adjacency",
             functional_ctrl: (18, 1),
             memory_ctrl: (15, 32),
         }),
@@ -512,18 +548,16 @@ fn build_obligations(words: &[u32], kind: &str) -> Result<ProofBundle, String> {
     let matches = |s: &LoopState, rf: &LoopState| -> Result<String, String> {
         let mut terms = Vec::new();
         for (r, v) in &rf.x {
-            let got = s
-                .x
-                .get(r)
-                .ok_or_else(|| format!("missing x{r} in invariant"))?;
-            terms.push(crate::json::s2("=", &got, &v));
+            let got =
+                s.x.get(r)
+                    .ok_or_else(|| format!("missing x{r} in invariant"))?;
+            terms.push(crate::json::s2("=", got, v));
         }
         for (r, v) in &rf.d {
-            let got = s
-                .d
-                .get(r)
-                .ok_or_else(|| format!("missing d{r} in invariant"))?;
-            terms.push(crate::json::s2("=", &got, &v));
+            let got =
+                s.d.get(r)
+                    .ok_or_else(|| format!("missing d{r} in invariant"))?;
+            terms.push(crate::json::s2("=", got, v));
         }
         Ok(format!("(and {})", terms.join(" ")))
     };
@@ -603,7 +637,11 @@ fn build_obligations(words: &[u32], kind: &str) -> Result<ProofBundle, String> {
             match kind {
                 "prefix_ge" => {
                     let total = bind_def(&mut defs, plus("accumulator", &fp_of("second")), FP);
-                    let hit = bind_def(&mut defs, crate::json::s2("fp.geq", &total, &target), "Bool");
+                    let hit = bind_def(
+                        &mut defs,
+                        crate::json::s2("fp.geq", &total, &target),
+                        "Bool",
+                    );
                     let go = format!("(and {more} (not {hit}))");
                     let ret = format!("(ite {hit} i n)");
                     let rf = invariant(ip1, "k".into(), total);
@@ -725,7 +763,11 @@ fn build_obligations(words: &[u32], kind: &str) -> Result<ProofBundle, String> {
         } else {
             format!(
                 "(or {})",
-                exits.iter().map(|(_, s)| s.path.as_str()).collect::<Vec<_>>().join(" ")
+                exits
+                    .iter()
+                    .map(|(_, s)| s.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
             )
         };
         proof.push((format!("{phase} total"), pre.clone(), all_paths));
@@ -745,7 +787,7 @@ fn build_obligations(words: &[u32], kind: &str) -> Result<ProofBundle, String> {
             proof.push((
                 format!("{phase} {j} permission"),
                 guard.clone(),
-                crate::json::s2("=", &has_write, &write_perm),
+                crate::json::s2("=", has_write, &write_perm),
             ));
             if s.writes.len() > 1 {
                 return Err("multiple stores".into());
@@ -780,10 +822,7 @@ fn build_obligations(words: &[u32], kind: &str) -> Result<ProofBundle, String> {
                     proof.push((
                         format!("{phase} {j} rank"),
                         guard.clone(),
-                        format!(
-                            "(bvult (bvsub n (bvadd i {})) (bvsub n i))",
-                            bv(1, 64)
-                        ),
+                        format!("(bvult (bvsub n (bvadd i {})) (bvsub n i))", bv(1, 64)),
                     ));
                 } else {
                     proof.push((
@@ -793,10 +832,9 @@ fn build_obligations(words: &[u32], kind: &str) -> Result<ProofBundle, String> {
                     ));
                 }
             } else {
-                let x0 = s
-                    .x
-                    .get(&0)
-                    .ok_or_else(|| "missing x0 on exit".to_string())?;
+                let x0 =
+                    s.x.get(&0)
+                        .ok_or_else(|| "missing x0 on exit".to_string())?;
                 proof.push((
                     format!("{phase} {j} exit"),
                     guard.clone(),
@@ -1050,9 +1088,7 @@ impl ScanContract {
 
     pub fn replay(&self, doc: &Json) -> Result<usize, String> {
         let kind = self.check.as_str();
-        let rows = doc
-            .as_arr()
-            .ok_or_else(|| "bad scan rows".to_string())?;
+        let rows = doc.as_arr().ok_or_else(|| "bad scan rows".to_string())?;
         if rows.is_empty() || rows.len() > 1000 {
             return Err("bad scan rows".into());
         }
@@ -1181,7 +1217,10 @@ impl ScanContract {
             }
         }
 
-        if sizes.len() != 3 || !sizes.contains(&0) || !sizes.contains(&1) || !sizes.contains(&2)
+        if sizes.len() != 3
+            || !sizes.contains(&0)
+            || !sizes.contains(&1)
+            || !sizes.contains(&2)
             || outcomes.len() != 2
         {
             return Err("incomplete scan coverage".into());
@@ -1251,7 +1290,9 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
     let mutation = run_control(tpl.functional_ctrl, false)?;
     let memory_control = run_control(tpl.memory_ctrl, true)?;
 
-    let exe_bytes = std::env::current_exe().and_then(fs::read).unwrap_or_default();
+    let exe_bytes = std::env::current_exe()
+        .and_then(fs::read)
+        .unwrap_or_default();
     let exe_hash = sha256_hex(&exe_bytes);
     let paths_count = bundle
         .obligations
@@ -1265,7 +1306,10 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
     m.insert("checker".into(), Json::Str(exe_hash.clone()));
     m.insert("code".into(), Json::Str(sha256_hex(&body)));
     m.insert("image".into(), Json::Str(sha256_hex(&image)));
-    m.insert("induction".into(), Json::Num(bundle.obligations.len() as f64));
+    m.insert(
+        "induction".into(),
+        Json::Num(bundle.obligations.len() as f64),
+    );
     m.insert("instructions".into(), Json::Num(words.len() as f64));
     m.insert("memory_control".into(), memory_control);
     m.insert("mutation".into(), mutation);
@@ -1316,7 +1360,10 @@ mod tests {
     #[test]
     fn proves_prefix_ge_induction_and_rejects_corruptions() {
         let bundle = build_obligations(&DEPTH, "prefix_ge").unwrap();
-        assert!(bundle.obligations.iter().any(|(l, _, _)| l.ends_with(" rank")));
+        assert!(bundle
+            .obligations
+            .iter()
+            .any(|(l, _, _)| l.ends_with(" rank")));
         let (err, _) = solve_obligations(&bundle.defs, &bundle.obligations).unwrap();
         assert!(err.is_none(), "{err:?}");
 

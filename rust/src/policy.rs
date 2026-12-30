@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use crate::arm64::{bv, choose, condition, extend, extract, extract_function, instructions, neg, RET};
+use crate::arm64::{
+    bv, choose, condition, extend, extract, extract_function, instructions, neg, RET,
+};
 use crate::contract::{parse_z3_info_version, run_z3};
 use crate::fp::logical_constant;
 use crate::json::{self, Json};
@@ -39,9 +41,9 @@ fn bv_flags(a: &str, b: &str, width: usize, sub: bool) -> (String, String, Strin
     let n = format!("(bvslt {v} {})", bv(0, width));
     let z = format!("(= {v} {})", bv(0, width));
     let c = if sub {
-        crate::json::s2("bvuge", &a, &b)
+        crate::json::s2("bvuge", a, b)
     } else {
-        crate::json::s2("bvult", &v, &a)
+        crate::json::s2("bvult", &v, a)
     };
     let wide = format!("({op} {} {})", extend(a, 1, true), extend(b, 1, true));
     let ov = format!("(distinct {wide} {})", extend(&v, 1, true));
@@ -49,10 +51,10 @@ fn bv_flags(a: &str, b: &str, width: usize, sub: bool) -> (String, String, Strin
 }
 
 fn fp_compare_flags(a: &str, b: &str) -> (String, String, String, String) {
-    let lt = crate::json::s2("fp.lt", &a, &b);
+    let lt = crate::json::s2("fp.lt", a, b);
     (
         lt.clone(),
-        crate::json::s2("fp.eq", &a, &b),
+        crate::json::s2("fp.eq", a, b),
         neg(&lt),
         format!("(or (fp.isNaN {a}) (fp.isNaN {b}))"),
     )
@@ -196,13 +198,17 @@ fn lex_dec(s: &str) -> Result<Vec<DTok>, String> {
                 }
                 let raw = &s[start..i];
                 if is_float {
-                    let v: f64 = raw.parse().map_err(|_| "unsupported decision expression".to_string())?;
+                    let v: f64 = raw
+                        .parse()
+                        .map_err(|_| "unsupported decision expression".to_string())?;
                     if !v.is_finite() {
                         return Err("unsupported decision expression".into());
                     }
                     out.push(DTok::Float(v));
                 } else {
-                    let v: u64 = raw.parse().map_err(|_| "unsupported decision expression".to_string())?;
+                    let v: u64 = raw
+                        .parse()
+                        .map_err(|_| "unsupported decision expression".to_string())?;
                     if v >= (1u64 << 63) {
                         return Err("unsupported decision expression".into());
                     }
@@ -407,7 +413,11 @@ fn parse_dec_expr(raw: &str) -> Result<DExpr, String> {
     Ok(e)
 }
 
-fn dexpr_to_smt(e: &DExpr, sorts: &crate::json::SmallMap<String, DSort>, env: &crate::json::SmallMap<String, String>) -> Result<(DSort, String), String> {
+fn dexpr_to_smt(
+    e: &DExpr,
+    sorts: &crate::json::SmallMap<String, DSort>,
+    env: &crate::json::SmallMap<String, String>,
+) -> Result<(DSort, String), String> {
     match e {
         DExpr::Var(k) => {
             let s = *sorts.get(k).ok_or_else(|| format!("unknown var {k}"))?;
@@ -433,7 +443,11 @@ fn dexpr_to_smt(e: &DExpr, sorts: &crate::json::SmallMap<String, DSort>, env: &c
             Ok((ts, choose(&cv, &tv, &fv)))
         }
         DExpr::And(xs) | DExpr::Or(xs) => {
-            let op = if matches!(e, DExpr::And(_)) { "and" } else { "or" };
+            let op = if matches!(e, DExpr::And(_)) {
+                "and"
+            } else {
+                "or"
+            };
             let mut vs = Vec::with_capacity(xs.len());
             for x in xs {
                 let (s, v) = dexpr_to_smt(x, sorts, env)?;
@@ -457,7 +471,11 @@ fn dexpr_to_smt(e: &DExpr, sorts: &crate::json::SmallMap<String, DSort>, env: &c
             if sa != DSort::I64 || sb != DSort::I64 {
                 return Err("unsupported decision expression".into());
             }
-            let q = choose(&format!("(= {vb} {})", bv(0, 64)), &bv(0, 64), &crate::json::s2("bvudiv", &va, &vb));
+            let q = choose(
+                &format!("(= {vb} {})", bv(0, 64)),
+                &bv(0, 64),
+                &crate::json::s2("bvudiv", &va, &vb),
+            );
             Ok((DSort::I64, format!("(bvsub {va} (bvmul {q} {vb}))")))
         }
         DExpr::Bin(op, l, r) => {
@@ -475,7 +493,10 @@ fn dexpr_to_smt(e: &DExpr, sorts: &crate::json::SmallMap<String, DSort>, env: &c
             } else {
                 if *op == '-' {
                     if let DExpr::Float(c) = r.as_ref() {
-                        return Ok((DSort::F64, fp_numeric_smt("add", lv, fp_lit((-c).to_bits()))));
+                        return Ok((
+                            DSort::F64,
+                            fp_numeric_smt("add", lv, fp_lit((-c).to_bits())),
+                        ));
                     }
                 }
                 let sym = match op {
@@ -531,7 +552,10 @@ enum DVal {
 
 fn eval_dec_concrete(e: &DExpr, env: &crate::json::SmallMap<String, DVal>) -> Result<DVal, String> {
     match e {
-        DExpr::Var(k) => env.get(k).copied().ok_or_else(|| format!("missing var {k}")),
+        DExpr::Var(k) => env
+            .get(k)
+            .copied()
+            .ok_or_else(|| format!("missing var {k}")),
         DExpr::Int(v) => Ok(DVal::I64(*v)),
         DExpr::Float(v) => Ok(DVal::F64(*v)),
         DExpr::Neg(x) => match eval_dec_concrete(x, env)? {
@@ -570,7 +594,7 @@ fn eval_dec_concrete(e: &DExpr, env: &crate::json::SmallMap<String, DVal>) -> Re
         },
         DExpr::Rem(a, b) => match (eval_dec_concrete(a, env)?, eval_dec_concrete(b, env)?) {
             (DVal::I64(x), DVal::I64(y)) => {
-                let q = if y == 0 { 0 } else { x / y };
+                let q = x.checked_div(y).unwrap_or(0);
                 Ok(DVal::I64(x.wrapping_sub(q.wrapping_mul(y))))
             }
             _ => Err("rem".into()),
@@ -692,7 +716,9 @@ impl PolicyContract {
             let l = lines[idx].clone();
             idx += 1;
             let rest = l.strip_prefix("input ").unwrap();
-            let (k_raw, t_raw) = rest.split_once(':').ok_or_else(|| "bad input".to_string())?;
+            let (k_raw, t_raw) = rest
+                .split_once(':')
+                .ok_or_else(|| "bad input".to_string())?;
             let k = k_raw.trim().to_string();
             let s = match t_raw.trim() {
                 "i64" => DSort::I64,
@@ -728,7 +754,11 @@ impl PolicyContract {
         }
         let expected_expr = parse_dec_expr(expr_raw.trim())?;
         let (exp_sort, expected_smt) = dexpr_to_smt(&expected_expr, &sorts, &env)?;
-        let want_sort = if result_kind == "i64" { DSort::I64 } else { DSort::F64 };
+        let want_sort = if result_kind == "i64" {
+            DSort::I64
+        } else {
+            DSort::F64
+        };
         if exp_sort != want_sort {
             return Err("decision result type".into());
         }
@@ -744,7 +774,9 @@ impl PolicyContract {
             let l = lines[idx].clone();
             idx += 1;
             let rest = l.strip_prefix("invariant ").unwrap();
-            let (k_raw, claim_raw) = rest.split_once(" = ").ok_or_else(|| "bad invariant".to_string())?;
+            let (k_raw, claim_raw) = rest
+                .split_once(" = ")
+                .ok_or_else(|| "bad invariant".to_string())?;
             let k = k_raw.trim().to_string();
             if !is_ident(&k) || inv_names.contains(&k) || claim_raw.len() > 2048 {
                 return Err("duplicate or large invariant".into());
@@ -825,11 +857,17 @@ impl PolicyContract {
             if obj.len() != 2 || !obj.contains_key("inputs") || !obj.contains_key("result") {
                 return Err("decision trace".into());
             }
-            let in_arr = obj["inputs"].as_arr().ok_or_else(|| "decision trace".to_string())?;
-            let res_hex = obj["result"].as_str().ok_or_else(|| "decision trace".to_string())?;
+            let in_arr = obj["inputs"]
+                .as_arr()
+                .ok_or_else(|| "decision trace".to_string())?;
+            let res_hex = obj["result"]
+                .as_str()
+                .ok_or_else(|| "decision trace".to_string())?;
             if in_arr.len() != self.inputs.len()
                 || res_hex.len() != 16
-                || !res_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                || !res_hex
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             {
                 return Err("decision trace".into());
             }
@@ -854,10 +892,13 @@ impl PolicyContract {
                     },
                 );
             }
-            let res_raw = u64::from_str_radix(res_hex, 16).map_err(|_| "decision trace".to_string())?;
+            let res_raw =
+                u64::from_str_radix(res_hex, 16).map_err(|_| "decision trace".to_string())?;
             let matches = match eval_dec_concrete(&self.expected_expr, &env)? {
                 DVal::I64(v) => v == res_raw,
-                DVal::F64(v) => v.to_bits() == res_raw || (v.is_nan() && f64::from_bits(res_raw).is_nan()),
+                DVal::F64(v) => {
+                    v.to_bits() == res_raw || (v.is_nan() && f64::from_bits(res_raw).is_nan())
+                }
                 DVal::Bool(_) => false,
             };
             if !matches {
@@ -873,7 +914,11 @@ impl PolicyContract {
             return Err("unobserved decision outcome".into());
         }
         for (c, (_, s)) in self.inputs.iter().enumerate() {
-            let needed: &[u64] = if *s == DSort::I64 { &SPECIAL_I64 } else { &SPECIAL_F64 };
+            let needed: &[u64] = if *s == DSort::I64 {
+                &SPECIAL_I64
+            } else {
+                &SPECIAL_F64
+            };
             if needed.iter().any(|x| !col_sets[c].contains(x)) {
                 return Err("missing extremes".into());
             }
@@ -884,13 +929,23 @@ impl PolicyContract {
 }
 
 type Flags = (String, String, String, String);
+type PolicyTranslation = (Vec<String>, Vec<(String, String)>, BTreeSet<(usize, u32)>);
+type PolicyTodoEntry = (
+    usize,
+    crate::json::Regs<String>,
+    crate::json::Regs<String>,
+    Option<Flags>,
+    String,
+);
 
-fn translate_policy(
-    law: &PolicyContract,
-    words: &[u32],
-) -> Result<(Vec<String>, Vec<(String, String)>, BTreeSet<(usize, u32)>), String> {
-    let mut todo: Vec<(usize, crate::json::Regs<String>, crate::json::Regs<String>, Option<Flags>, String)> =
-        vec![(0, law.x_regs.clone(), law.d_regs.clone(), None, "true".into())];
+fn translate_policy(law: &PolicyContract, words: &[u32]) -> Result<PolicyTranslation, String> {
+    let mut todo: Vec<PolicyTodoEntry> = vec![(
+        0,
+        law.x_regs.clone(),
+        law.d_regs.clone(),
+        None,
+        "true".into(),
+    )];
     let mut visited = BTreeSet::new();
     let mut exits = Vec::new();
     let mut flips = BTreeSet::new();
@@ -942,7 +997,13 @@ fn translate_policy(
             }
             let test = condition(rd & 15, f.as_ref())?;
             let taken = bind(crate::json::s2("and", &g, &test), "Bool");
-            todo.push(((pc as i64 + delta) as usize, x.clone(), d.clone(), f.clone(), taken));
+            todo.push((
+                (pc as i64 + delta) as usize,
+                x.clone(),
+                d.clone(),
+                f.clone(),
+                taken,
+            ));
             g = bind(format!("(and {g} {})", neg(&test)), "Bool");
             flips.insert((pc, 1));
         } else if (w & 0xFE00_0000) == 0xB400_0000 {
@@ -957,7 +1018,13 @@ fn translate_policy(
                 format!("(= {rv} {})", bv(0, 64))
             };
             let taken = bind(crate::json::s2("and", &g, &test), "Bool");
-            todo.push(((pc as i64 + delta) as usize, x.clone(), d.clone(), f.clone(), taken));
+            todo.push((
+                (pc as i64 + delta) as usize,
+                x.clone(),
+                d.clone(),
+                f.clone(),
+                taken,
+            ));
             g = bind(format!("(and {g} {})", neg(&test)), "Bool");
             flips.insert((pc, 1 << 24));
         } else if (w & 0x7FE0_0800) == 0x1A80_0000 {
@@ -977,16 +1044,35 @@ fn translate_policy(
             flips.insert((pc, 4096));
         } else if (w & 0xFFE0_0410) == 0xFA40_0000 {
             let test = condition((w >> 12) & 15, f.as_ref())?;
-            let rhs = if (w & 2048) != 0 { bv(rm as u64, 64) } else { read_x(rm, &x)? };
+            let rhs = if (w & 2048) != 0 {
+                bv(rm as u64, 64)
+            } else {
+                read_x(rm, &x)?
+            };
             let nf = bv_flags(&read_x(rn, &x)?, &rhs, 64, true);
             f = Some((
-                bind(choose(&test, &nf.0, if (rd & 8) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &nf.1, if (rd & 4) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &nf.2, if (rd & 2) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &nf.3, if (rd & 1) != 0 { "true" } else { "false" }), "Bool"),
+                bind(
+                    choose(&test, &nf.0, if (rd & 8) != 0 { "true" } else { "false" }),
+                    "Bool",
+                ),
+                bind(
+                    choose(&test, &nf.1, if (rd & 4) != 0 { "true" } else { "false" }),
+                    "Bool",
+                ),
+                bind(
+                    choose(&test, &nf.2, if (rd & 2) != 0 { "true" } else { "false" }),
+                    "Bool",
+                ),
+                bind(
+                    choose(&test, &nf.3, if (rd & 1) != 0 { "true" } else { "false" }),
+                    "Bool",
+                ),
             ));
         } else if matches!(op, 0xEB00_0000 | 0xAB00_0000 | 0xCB00_0000 | 0x8B00_0000)
-            || matches!(w & 0xFFC0_0000, 0xF100_0000 | 0xB100_0000 | 0x9100_0000 | 0xD100_0000)
+            || matches!(
+                w & 0xFFC0_0000,
+                0xF100_0000 | 0xB100_0000 | 0x9100_0000 | 0xD100_0000
+            )
         {
             let imm = (w & 0x1F00_0000) == 0x1100_0000;
             if imm && (rn == 31 || (rd == 31 && (w & 0x2000_0000) == 0)) {
@@ -1024,7 +1110,12 @@ fn translate_policy(
             if rn == 31 {
                 return Err("stack compare".into());
             }
-            let nf = bv_flags(&extract(&read_x(rn, &x)?, 31, 0), &bv(((w >> 10) & 4095) as u64, 32), 32, true);
+            let nf = bv_flags(
+                &extract(&read_x(rn, &x)?, 31, 0),
+                &bv(((w >> 10) & 4095) as u64, 32),
+                32,
+                true,
+            );
             f = Some((
                 bind(nf.0, "Bool"),
                 bind(nf.1, "Bool"),
@@ -1038,7 +1129,7 @@ fn translate_policy(
             let v = format!("(bvor {} {})", read_x(rn, &x)?, read_x(rm, &x)?);
             x.insert(rd, bind(v, "(_ BitVec 64)"));
         } else if matches!(w & 0x7F80_0000, 0x5280_0000 | 0x7280_0000 | 0x1280_0000) {
-            let shift = (((w >> 21) & 3) * 16) as u32;
+            let shift = ((w >> 21) & 3) * 16;
             let width = if (w >> 31) != 0 { 64 } else { 32 };
             if shift >= width {
                 return Err("move shift".into());
@@ -1047,7 +1138,11 @@ fn translate_policy(
             let kind = (w >> 29) & 3;
             let mut val = bv(if kind == 0 { !imm } else { imm }, 64);
             if kind == 3 {
-                val = format!("(bvor {val} (bvand {} {}))", read_x(rd, &x)?, bv(!(65535u64 << shift), 64));
+                val = format!(
+                    "(bvor {val} (bvand {} {}))",
+                    read_x(rd, &x)?,
+                    bv(!(65535u64 << shift), 64)
+                );
             }
             if width == 32 {
                 val = extend(&extract(&val, 31, 0), 32, false);
@@ -1068,7 +1163,11 @@ fn translate_policy(
             }
             let a = read_x(rn, &x)?;
             let b = read_x(rm, &x)?;
-            let v = choose(&format!("(= {b} {})", bv(0, 64)), &bv(0, 64), &crate::json::s2("bvudiv", &a, &b));
+            let v = choose(
+                &format!("(= {b} {})", bv(0, 64)),
+                &bv(0, 64),
+                &crate::json::s2("bvudiv", &a, &b),
+            );
             x.insert(rd, bind(v, "(_ BitVec 64)"));
         } else if (w & 0xFFE0_8000) == 0x9B00_8000 {
             if rd > 17 {
@@ -1083,18 +1182,18 @@ fn translate_policy(
             );
             x.insert(rd, bind(v, "(_ BitVec 64)"));
         } else if (w & 0xFFFF_FFE0) == 0x6F00_E400 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             d.insert(rd, fp_lit(0));
         } else if op_fffc == 0x9E67_0000 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let v = format!("((_ to_fp 11 53) {})", read_x(rn, &x)?);
             d.insert(rd, bind(v, FP));
         } else if (w & 0xFFE0_1FE0) == 0x1E60_1000 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let m = ((w >> 13) & 255) as u64;
@@ -1116,13 +1215,25 @@ fn translate_policy(
             let test = condition((w >> 12) & 15, f.as_ref())?;
             let nf = fp_compare_flags(&read_d(rn, &d)?, &read_d(rm, &d)?);
             f = Some((
-                bind(choose(&test, &nf.0, if (rd & 8) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &nf.1, if (rd & 4) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &nf.2, if (rd & 2) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &nf.3, if (rd & 1) != 0 { "true" } else { "false" }), "Bool"),
+                bind(
+                    choose(&test, &nf.0, if (rd & 8) != 0 { "true" } else { "false" }),
+                    "Bool",
+                ),
+                bind(
+                    choose(&test, &nf.1, if (rd & 4) != 0 { "true" } else { "false" }),
+                    "Bool",
+                ),
+                bind(
+                    choose(&test, &nf.2, if (rd & 2) != 0 { "true" } else { "false" }),
+                    "Bool",
+                ),
+                bind(
+                    choose(&test, &nf.3, if (rd & 1) != 0 { "true" } else { "false" }),
+                    "Bool",
+                ),
             ));
         } else if (w & 0xFFE0_0C00) == 0x1E60_0C00 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let test = condition((w >> 12) & 15, f.as_ref())?;
@@ -1130,7 +1241,7 @@ fn translate_policy(
             d.insert(rd, bind(v, FP));
             flips.insert((pc, 4096));
         } else if matches!(op, 0x1E60_0800 | 0x1E60_1800 | 0x1E60_2800 | 0x1E60_3800) {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let sym = match (w >> 12) & 3 {
@@ -1143,16 +1254,20 @@ fn translate_policy(
             d.insert(rd, bind(v, FP));
             flips.insert((pc, 4096));
         } else if op_fffc == 0x1E60_C000 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
             let v = format!("(fp.abs {})", read_d(rn, &d)?);
             d.insert(rd, bind(v, FP));
         } else if op == 0x7EE0_D400 {
-            if rd >= 8 && rd < 16 {
+            if (8..16).contains(&rd) {
                 return Err("saved FP register".into());
             }
-            let v = format!("(fp.abs (fp.sub RNE {} {}))", read_d(rn, &d)?, read_d(rm, &d)?);
+            let v = format!(
+                "(fp.abs (fp.sub RNE {} {}))",
+                read_d(rn, &d)?,
+                read_d(rm, &d)?
+            );
             d.insert(rd, bind(v, FP));
             flips.insert((pc, 1 << 16));
         } else {
@@ -1170,7 +1285,11 @@ fn translate_policy(
 fn input_decls(law: &PolicyContract) -> String {
     let mut s = String::new();
     for (k, sort) in &law.inputs {
-        let ty = if *sort == DSort::I64 { "(_ BitVec 64)" } else { FP };
+        let ty = if *sort == DSort::I64 {
+            "(_ BitVec 64)"
+        } else {
+            FP
+        };
         s.push_str(&format!("(declare-const in_{k} {ty})\n"));
     }
     s
@@ -1186,7 +1305,11 @@ fn prove_policy(
     let mut goals: Vec<(String, String)> = Vec::new();
     let all_g = format!(
         "(or {})",
-        exits.iter().map(|(g, _)| g.as_str()).collect::<Vec<_>>().join(" ")
+        exits
+            .iter()
+            .map(|(g, _)| g.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     goals.push(("total".into(), crate::json::s1("not", &all_g)));
     if !law.outcomes.is_empty() {
@@ -1201,9 +1324,16 @@ fn prove_policy(
         goals.push(("range".into(), crate::json::s1("not", &in_range)));
     }
     for (g, v) in &exits {
-        goals.push(("return".into(), format!("(and {g} (distinct {v} {}))", law.expected_smt)));
+        goals.push((
+            "return".into(),
+            format!("(and {g} (distinct {v} {}))", law.expected_smt),
+        ));
     }
-    let out_sort = if law.result_kind == "i64" { "(_ BitVec 64)" } else { FP };
+    let out_sort = if law.result_kind == "i64" {
+        "(_ BitVec 64)"
+    } else {
+        FP
+    };
     for (key, _, ismt) in &law.invariants {
         for (g, v) in &exits {
             goals.push((
@@ -1214,17 +1344,24 @@ fn prove_policy(
     }
     let _ = out_sort;
 
-    let mut q = String::from("(set-logic QF_FPBV)\n(set-option :timeout 10000)\n(get-info :version)\n");
+    let mut q =
+        String::from("(set-logic QF_FPBV)\n(set-option :timeout 10000)\n(get-info :version)\n");
     q.push_str(&decls);
     for d in &defs {
         q.push_str(d);
         q.push('\n');
     }
     for (_, bad_term) in &goals {
-        q.push_str(&format!("(push)\n(assert {bad_term})\n(check-sat)\n(pop)\n"));
+        q.push_str(&format!(
+            "(push)\n(assert {bad_term})\n(check-sat)\n(pop)\n"
+        ));
     }
     let lines = run_z3(&q)?;
-    let solver_ver = parse_z3_info_version(lines.first().ok_or_else(|| "inconclusive decision".to_string())?);
+    let solver_ver = parse_z3_info_version(
+        lines
+            .first()
+            .ok_or_else(|| "inconclusive decision".to_string())?,
+    );
     let answers = &lines[1..];
     if answers.len() != goals.len() {
         return Err("inconclusive decision".into());
@@ -1292,7 +1429,10 @@ fn prove_policy(
             mq.push_str("(push)\n");
             for ((k, s), &v) in law.inputs.iter().zip(raw_in.iter()) {
                 if *s == DSort::I64 {
-                    mq.push_str(&format!("(define-fun in_{k} () (_ BitVec 64) {})\n", bv(v, 64)));
+                    mq.push_str(&format!(
+                        "(define-fun in_{k} () (_ BitVec 64) {})\n",
+                        bv(v, 64)
+                    ));
                 } else {
                     mq.push_str(&format!("(define-fun in_{k} () {FP} {})\n", fp_lit(v)));
                 }
@@ -1324,21 +1464,28 @@ fn prove_policy(
 }
 
 pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result<Json, String> {
-    let raw_spec = fs::read(spec_path).map_err(|e| format!("cannot read {}: {e}", spec_path.display()))?;
-    let source = std::str::from_utf8(&raw_spec).map_err(|_| "invalid UTF-8 in law file".to_string())?;
+    let raw_spec =
+        fs::read(spec_path).map_err(|e| format!("cannot read {}: {e}", spec_path.display()))?;
+    let source =
+        std::str::from_utf8(&raw_spec).map_err(|_| "invalid UTF-8 in law file".to_string())?;
     let mut law = PolicyContract::parse(source)?;
 
-    let raw_trace = fs::read(trace_path).map_err(|e| format!("cannot read trace {}: {e}", trace_path.display()))?;
-    let trace_str = std::str::from_utf8(&raw_trace).map_err(|_| "invalid UTF-8 in trace".to_string())?;
+    let raw_trace = fs::read(trace_path)
+        .map_err(|e| format!("cannot read trace {}: {e}", trace_path.display()))?;
+    let trace_str =
+        std::str::from_utf8(&raw_trace).map_err(|_| "invalid UTF-8 in trace".to_string())?;
     let trace_doc = json::parse_strict(trace_str)?;
     let rows = law.replay(&trace_doc)?;
 
-    let image = fs::read(binary_path).map_err(|e| format!("cannot read binary {}: {e}", binary_path.display()))?;
+    let image = fs::read(binary_path)
+        .map_err(|e| format!("cannot read binary {}: {e}", binary_path.display()))?;
     let (offset, body, _) = extract_function(&image, &law.machine, false, 256)?;
     let words = instructions(&body)?;
     let (count, inv_controls, mutation, solver_ver) = prove_policy(&law, &words)?;
 
-    let exe_bytes = std::env::current_exe().and_then(fs::read).unwrap_or_default();
+    let exe_bytes = std::env::current_exe()
+        .and_then(fs::read)
+        .unwrap_or_default();
     let exe_hash = sha256_hex(&exe_bytes);
 
     let mut m = BTreeMap::new();
@@ -1351,8 +1498,14 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
     m.insert("invariants".into(), Json::Obj(inv_controls));
     m.insert("mutation".into(), mutation);
     m.insert("offset".into(), Json::Num(offset as f64));
-    m.insert("outcomes".into(), Json::Arr(law.outcomes.iter().map(|&v| Json::Int(v as i128)).collect()));
-    m.insert("padding".into(), Json::Num((body.len() - 4 * words.len()) as f64));
+    m.insert(
+        "outcomes".into(),
+        Json::Arr(law.outcomes.iter().map(|&v| Json::Int(v as i128)).collect()),
+    );
+    m.insert(
+        "padding".into(),
+        Json::Num((body.len() - 4 * words.len()) as f64),
+    );
     m.insert("paths".into(), Json::Num(count as f64));
     m.insert("paths_checker".into(), Json::Str(exe_hash.clone()));
     m.insert("policy_checker".into(), Json::Str(exe_hash.clone()));
@@ -1403,13 +1556,27 @@ invariant expiry = decision < end or result == 0
 check gate = machine_matches_outputs
 reject gate: instruction
 cover outcomes 0 1"#;
-        let words = [0xF100001Fu32, 0xFA421024, 0x1A9FD7E8, 0x1E612000, 0x1A88D3E0, 0xD65F03C0];
+        let words = [
+            0xF100001Fu32,
+            0xFA421024,
+            0x1A9FD7E8,
+            0x1E612000,
+            0x1A88D3E0,
+            0xD65F03C0,
+        ];
         let mut c = PolicyContract::parse(spec).unwrap();
         let seed: [u64; 5] = [1, 12, 11, 60.0f64.to_bits(), 59.0f64.to_bits()];
         let specials = [
-            0u64, 1, (1u64 << 63) - 1, 1u64 << 63, u64::MAX,
-            0x7FEFFFFFFFFFFFFF, 0x7FF0000000000000, 0xFFF0000000000000,
-            0x7FF8000000000000, 0x7FF0000000000001,
+            0u64,
+            1,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            u64::MAX,
+            0x7FEFFFFFFFFFFFFF,
+            0x7FF0000000000000,
+            0xFFF0000000000000,
+            0x7FF8000000000000,
+            0x7FF0000000000001,
         ];
         let mut rows = Vec::new();
         for k in 0..5 {
@@ -1420,7 +1587,10 @@ cover outcomes 0 1"#;
                     && (v[1] as i64) > (v[2] as i64)
                     && f64::from_bits(v[3]) > f64::from_bits(v[4]);
                 let mut row = BTreeMap::new();
-                row.insert("inputs".into(), Json::Arr(v.iter().map(|x| Json::Str(format!("{x:016x}"))).collect()));
+                row.insert(
+                    "inputs".into(),
+                    Json::Arr(v.iter().map(|x| Json::Str(format!("{x:016x}"))).collect()),
+                );
                 row.insert("result".into(), Json::Str(format!("{:016x}", yes as u64)));
                 rows.push(Json::Obj(row));
             }

@@ -226,7 +226,12 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 }
                 out.push(Tok::Ident(input[start..i].to_string()));
             }
-            other => return Err(format!("unexpected character '{}' in expression", other as char)),
+            other => {
+                return Err(format!(
+                    "unexpected character '{}' in expression",
+                    other as char
+                ))
+            }
         }
     }
     out.push(Tok::Eof);
@@ -257,7 +262,9 @@ pub fn parse_scalar_literal(raw: &str) -> Result<Scalar, String> {
         && !clean.starts_with('.')
         && !clean.ends_with('.')
     {
-        let n: f64 = s.parse().map_err(|_| format!("invalid number literal {raw}"))?;
+        let n: f64 = s
+            .parse()
+            .map_err(|_| format!("invalid number literal {raw}"))?;
         if !n.is_finite() {
             return Err(format!("non-finite literal {raw}"));
         }
@@ -500,7 +507,9 @@ impl ExprParser {
                                 return Err("count() expects ')'".into());
                             }
                             if !self.file_sets.contains(&first) {
-                                return Err(format!("unknown file or source set {first:?} in count()"));
+                                return Err(format!(
+                                    "unknown file or source set {first:?} in count()"
+                                ));
                             }
                             return Ok(Expr::Var(format!("count({first})")));
                         }
@@ -509,7 +518,9 @@ impl ExprParser {
                                 return Err(format!("{name}() expects ')'"));
                             }
                             if !self.images.contains(&first) {
-                                return Err(format!("unknown image artifact {first:?} in {name}()"));
+                                return Err(format!(
+                                    "unknown image artifact {first:?} in {name}()"
+                                ));
                             }
                             return Ok(Expr::Var(format!("{name}({first})")));
                         }
@@ -519,16 +530,24 @@ impl ExprParser {
                             }
                             let second = match self.bump() {
                                 Tok::Ident(t) => t,
-                                _ => return Err("pixel_rmse(a, b) expects a second image name".into()),
+                                _ => {
+                                    return Err(
+                                        "pixel_rmse(a, b) expects a second image name".into()
+                                    )
+                                }
                             };
                             if !matches!(self.bump(), Tok::RParen) {
                                 return Err("pixel_rmse() expects ')'".into());
                             }
                             if !self.images.contains(&first) {
-                                return Err(format!("unknown image artifact {first:?} in pixel_rmse()"));
+                                return Err(format!(
+                                    "unknown image artifact {first:?} in pixel_rmse()"
+                                ));
                             }
                             if !self.images.contains(&second) {
-                                return Err(format!("unknown image artifact {second:?} in pixel_rmse()"));
+                                return Err(format!(
+                                    "unknown image artifact {second:?} in pixel_rmse()"
+                                ));
                             }
                             return Ok(Expr::Var(format!("pixel_rmse({first},{second})")));
                         }
@@ -552,11 +571,17 @@ impl ExprParser {
                         }
                         "tier_count" | "tier_ratio" => {
                             if !matches!(self.bump(), Tok::Comma) {
-                                return Err(format!("{name}(u, \"tier\") expects a tier name argument"));
+                                return Err(format!(
+                                    "{name}(u, \"tier\") expects a tier name argument"
+                                ));
                             }
                             let tier_str = match self.bump() {
                                 Tok::Str(t) => t,
-                                _ => return Err(format!("{name}(u, \"tier\") expects a quoted tier name")),
+                                _ => {
+                                    return Err(format!(
+                                        "{name}(u, \"tier\") expects a quoted tier name"
+                                    ))
+                                }
                             };
                             if !matches!(self.bump(), Tok::RParen) {
                                 return Err(format!("{name}() expects ')'"));
@@ -575,7 +600,9 @@ impl ExprParser {
                     }
                 }
                 if !matches!(self.peek(), Tok::Dot) {
-                    return Err(format!("bare identifier {name:?} is not allowed; use json.field or count(set)"));
+                    return Err(format!(
+                        "bare identifier {name:?} is not allowed; use json.field or count(set)"
+                    ));
                 }
                 if !self.jsons.contains(&name) {
                     return Err(format!("unknown json artifact {name:?}"));
@@ -654,7 +681,11 @@ fn is_numeric_probe(name: &str) -> bool {
         || name.starts_with("unpaired_bridge_count(")
 }
 
-fn record_var(name: &str, expected: Option<Kind>, vars: &mut BTreeMap<String, Kind>) -> Result<Option<Kind>, String> {
+fn record_var(
+    name: &str,
+    expected: Option<Kind>,
+    vars: &mut BTreeMap<String, Kind>,
+) -> Result<Option<Kind>, String> {
     if is_numeric_probe(name) {
         if let Some(k) = expected {
             if k != Kind::Num {
@@ -667,7 +698,11 @@ fn record_var(name: &str, expected: Option<Kind>, vars: &mut BTreeMap<String, Ki
     if let Some(&prev) = vars.get(name) {
         if let Some(exp) = expected {
             if prev != exp {
-                return Err(format!("inconsistent type for {name}: {} vs {}", prev.name(), exp.name()));
+                return Err(format!(
+                    "inconsistent type for {name}: {} vs {}",
+                    prev.name(),
+                    exp.name()
+                ));
             }
         }
         return Ok(Some(prev));
@@ -679,7 +714,11 @@ fn record_var(name: &str, expected: Option<Kind>, vars: &mut BTreeMap<String, Ki
     Ok(None)
 }
 
-fn infer(expr: &Expr, expected: Option<Kind>, vars: &mut BTreeMap<String, Kind>) -> Result<Option<Kind>, String> {
+fn infer(
+    expr: &Expr,
+    expected: Option<Kind>,
+    vars: &mut BTreeMap<String, Kind>,
+) -> Result<Option<Kind>, String> {
     match expr {
         Expr::Lit(s) => {
             let k = s.kind();
@@ -720,7 +759,11 @@ fn infer(expr: &Expr, expected: Option<Kind>, vars: &mut BTreeMap<String, Kind>)
             }
             Ok(Some(Kind::Bool))
         }
-        Expr::If { cond, then_br, else_br } => {
+        Expr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
             infer(cond, Some(Kind::Bool), vars)?;
             let tb = infer(then_br, expected, vars)?;
             let te = infer(else_br, tb.or(expected), vars)?;
@@ -796,7 +839,11 @@ pub fn to_smt(expr: &Expr, env: &BTreeMap<String, String>) -> Result<String, Str
             let parts: Result<Vec<_>, _> = xs.iter().map(|x| to_smt(x, env)).collect();
             Ok(format!("(or {})", parts?.join(" ")))
         }
-        Expr::If { cond, then_br, else_br } => Ok(format!(
+        Expr::If {
+            cond,
+            then_br,
+            else_br,
+        } => Ok(format!(
             "(ite {} {} {})",
             to_smt(cond, env)?,
             to_smt(then_br, env)?,
@@ -869,7 +916,11 @@ pub fn eval(expr: &Expr, values: &BTreeMap<String, Val>) -> Result<Val, String> 
             }
             Ok(Val::Bool(false))
         }
-        Expr::If { cond, then_br, else_br } => match eval(cond, values)? {
+        Expr::If {
+            cond,
+            then_br,
+            else_br,
+        } => match eval(cond, values)? {
             Val::Bool(true) => eval(then_br, values),
             Val::Bool(false) => eval(else_br, values),
             _ => Err("if condition expects bool".into()),

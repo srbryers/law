@@ -24,9 +24,11 @@ impl LangStyle {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if [".py", ".sh", ".bash", ".zsh", ".toml", ".yaml", ".yml", ".rb", ".law"]
-            .iter()
-            .any(|ext| lower.ends_with(ext))
+        if [
+            ".py", ".sh", ".bash", ".zsh", ".toml", ".yaml", ".yml", ".rb", ".law",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
         {
             Self::Hash
         } else if lower.ends_with(".rs") || lower.ends_with(".swift") {
@@ -191,8 +193,10 @@ pub fn lex_source<'a>(src: &'a str, style: LangStyle) -> Vec<LexToken<'a>> {
         }
 
         // Block comments (nested for Rust/Swift/Lean)
-        if matches!(style, LangStyle::CStyle | LangStyle::RustSwift | LangStyle::SqlLean)
-            && c == b'/'
+        if matches!(
+            style,
+            LangStyle::CStyle | LangStyle::RustSwift | LangStyle::SqlLean
+        ) && c == b'/'
             && i + 1 < n
             && b[i + 1] == b'*'
         {
@@ -278,7 +282,10 @@ pub fn lex_source<'a>(src: &'a str, style: LangStyle) -> Vec<LexToken<'a>> {
                             h += 1;
                         }
                         if h == hashes {
-                            raw_tokens.push((start_line, RawTok::Str(Cow::Borrowed(&src[content_start..i]))));
+                            raw_tokens.push((
+                                start_line,
+                                RawTok::Str(Cow::Borrowed(&src[content_start..i])),
+                            ));
                             i = i + 1 + hashes;
                             break;
                         }
@@ -590,8 +597,10 @@ pub fn lex_structural<'a>(src: &'a str, style: LangStyle) -> Vec<StructToken<'a>
         }
 
         // Block comments
-        if matches!(style, LangStyle::CStyle | LangStyle::RustSwift | LangStyle::SqlLean)
-            && c == b'/'
+        if matches!(
+            style,
+            LangStyle::CStyle | LangStyle::RustSwift | LangStyle::SqlLean
+        ) && c == b'/'
             && i + 1 < n
             && b[i + 1] == b'*'
         {
@@ -734,7 +743,12 @@ pub fn lex_structural<'a>(src: &'a str, style: LangStyle) -> Vec<StructToken<'a>
                 if b[i] == b'\n' {
                     line += 1;
                 }
-                if style == LangStyle::SqlLean && q == b'\'' && b[i] == b'\'' && i + 1 < n && b[i + 1] == b'\'' {
+                if style == LangStyle::SqlLean
+                    && q == b'\''
+                    && b[i] == b'\''
+                    && i + 1 < n
+                    && b[i + 1] == b'\''
+                {
                     has_escape = true;
                     i += 2;
                     continue;
@@ -758,7 +772,12 @@ pub fn lex_structural<'a>(src: &'a str, style: LangStyle) -> Vec<StructToken<'a>
                 let mut buf = String::with_capacity(end_pos - content_start);
                 let mut k = content_start;
                 while k < end_pos {
-                    if style == LangStyle::SqlLean && q == b'\'' && b[k] == b'\'' && k + 1 < end_pos && b[k + 1] == b'\'' {
+                    if style == LangStyle::SqlLean
+                        && q == b'\''
+                        && b[k] == b'\''
+                        && k + 1 < end_pos
+                        && b[k + 1] == b'\''
+                    {
                         buf.push('\'');
                         k += 2;
                     } else if b[k] == b'\\' && k + 1 < end_pos && style != LangStyle::SqlLean {
@@ -906,7 +925,10 @@ pub fn run() {
         assert!(!calls.contains(&"eval"));
         assert!(strs.contains(&"English_Oak"));
         // Line numbers must be in executable code, not comment line 2
-        let mask_tok = toks.iter().find(|t| t.kind == LexKind::Ident && t.text == "MASK").unwrap();
+        let mask_tok = toks
+            .iter()
+            .find(|t| t.kind == LexKind::Ident && t.text == "MASK")
+            .unwrap();
         assert_eq!(mask_tok.line, 7);
     }
 
@@ -921,7 +943,11 @@ export function trigger() {
 }
 "#;
         let toks = lex_structural(code, LangStyle::CStyle);
-        assert!(toks.iter().any(|t| matches!(t.kind, StructTokKind::Ident("setTimeout"))));
-        assert!(toks.iter().any(|t| matches!(t.kind, StructTokKind::Num("650"))));
+        assert!(toks
+            .iter()
+            .any(|t| matches!(t.kind, StructTokKind::Ident("setTimeout"))));
+        assert!(toks
+            .iter()
+            .any(|t| matches!(t.kind, StructTokKind::Num("650"))));
     }
 }

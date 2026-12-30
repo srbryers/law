@@ -513,8 +513,12 @@ impl CallsContract {
             let l = lines[idx].clone();
             idx += 1;
             let rest = l.strip_prefix("output ").unwrap();
-            let (lhs, rhs) = rest.split_once(" = ").ok_or_else(|| "bad output".to_string())?;
-            let (k_raw, ty_raw) = lhs.split_once(':').ok_or_else(|| "bad output".to_string())?;
+            let (lhs, rhs) = rest
+                .split_once(" = ")
+                .ok_or_else(|| "bad output".to_string())?;
+            let (k_raw, ty_raw) = lhs
+                .split_once(':')
+                .ok_or_else(|| "bad output".to_string())?;
             let k = k_raw.trim().to_string();
             let ty = ty_raw.trim();
             if !is_ident(&k) || inputs.contains(&k) || out_names.contains(&k) || rhs.len() >= 1024 {
@@ -568,7 +572,9 @@ impl CallsContract {
             expected: String::new(),
             cases: Vec::new(),
         };
-        let sym_args: Vec<String> = (0..contract.inputs.len()).map(|i| format!("a{i}")).collect();
+        let sym_args: Vec<String> = (0..contract.inputs.len())
+            .map(|i| format!("a{i}"))
+            .collect();
         let expected_val = contract.eval_symbolic(&sym_args)?;
         contract.expected = expected_val.smt().to_string();
         Ok(contract)
@@ -622,7 +628,11 @@ impl CallsContract {
         Ok(v)
     }
 
-    fn visit_sym(&self, e: &CallsExpr, env: &crate::json::SmallMap<&str, &str>) -> Result<SymVal, String> {
+    fn visit_sym(
+        &self,
+        e: &CallsExpr,
+        env: &crate::json::SmallMap<&str, &str>,
+    ) -> Result<SymVal, String> {
         match e {
             CallsExpr::If(test, yes, no) => {
                 let g = self.visit_sym(test, env)?;
@@ -631,7 +641,7 @@ impl CallsContract {
                 let (Some(gb), Some(yf), Some(nf)) = (g.as_bool(), y.as_f64(), n.as_f64()) else {
                     return Err("conditional call types".into());
                 };
-                Ok(SymVal::F64(crate::json::s3("ite", &gb, &yf, &nf)))
+                Ok(SymVal::F64(crate::json::s3("ite", gb, yf, nf)))
             }
             CallsExpr::Call(name, args) if name == "invalid" && args.is_empty() => {
                 Ok(SymVal::F64(NAN_FP.into()))
@@ -656,7 +666,9 @@ impl CallsContract {
             CallsExpr::Call(name, args) if name == "positive" && args.len() == 1 => {
                 let a = self.visit_sym(&args[0], env)?;
                 let af = a.as_f64().ok_or_else(|| "bad clamp".to_string())?;
-                Ok(SymVal::F64(format!("(ite (fp.gt {af} {ZERO}) {af} {ZERO})")))
+                Ok(SymVal::F64(format!(
+                    "(ite (fp.gt {af} {ZERO}) {af} {ZERO})"
+                )))
             }
             CallsExpr::Add(l, r) | CallsExpr::Sub(l, r) => {
                 let a = self.visit_sym(l, env)?;
@@ -677,7 +689,7 @@ impl CallsContract {
                 let (Some(af), Some(bf)) = (a.as_f64(), b.as_f64()) else {
                     return Err("bad comparison".into());
                 };
-                Ok(SymVal::Bool(crate::json::s2("fp.lt", &af, &bf)))
+                Ok(SymVal::Bool(crate::json::s2("fp.lt", af, bf)))
             }
             CallsExpr::And(xs) => {
                 let mut terms = Vec::with_capacity(xs.len());
@@ -708,7 +720,11 @@ impl CallsContract {
         Ok(v)
     }
 
-    fn visit_concrete(&self, e: &CallsExpr, env: &crate::json::SmallMap<&str, f64>) -> Result<FpEval, String> {
+    fn visit_concrete(
+        &self,
+        e: &CallsExpr,
+        env: &crate::json::SmallMap<&str, f64>,
+    ) -> Result<FpEval, String> {
         match e {
             CallsExpr::If(test, yes, no) => {
                 let g = self.visit_concrete(test, env)?;
@@ -750,13 +766,13 @@ impl CallsContract {
             }
             CallsExpr::Add(l, r) | CallsExpr::Sub(l, r) => {
                 match (self.visit_concrete(l, env)?, self.visit_concrete(r, env)?) {
-                    (FpEval::F64(a), FpEval::F64(b)) => Ok(FpEval::F64(
-                        if matches!(e, CallsExpr::Sub(_, _)) {
+                    (FpEval::F64(a), FpEval::F64(b)) => {
+                        Ok(FpEval::F64(if matches!(e, CallsExpr::Sub(_, _)) {
                             a - b
                         } else {
                             a + b
-                        },
-                    )),
+                        }))
+                    }
                     _ => Err("bad addition".into()),
                 }
             }
@@ -852,7 +868,9 @@ impl CallsContract {
     }
 }
 
-fn layout(words: &[u32]) -> Result<(usize, std::ops::Range<u32>, &'static [u32], usize), String> {
+type FrameLayout = (usize, std::ops::Range<u32>, &'static [u32], usize);
+
+fn layout(words: &[u32]) -> Result<FrameLayout, String> {
     if words.starts_with(&[0x6DBD_2BEB, 0x6D01_23E9, 0xA902_7BFD, 0x9100_83FD]) {
         return Ok((4, 8..12, &[0xA942_7BFD, 0x6D41_23E9, 0x6CC3_2BEB], 48));
     }
@@ -892,26 +910,36 @@ fn bind_call_def(defs: &mut Vec<String>, val: String, ty: &str) -> String {
     k
 }
 
+type SymbolicWalkOut = (Vec<String>, Vec<(String, SymVal, Vec<String>)>);
+type SymbolicStackEntry = (
+    usize,
+    crate::json::Regs<String>,
+    crate::json::Regs<SymX>,
+    bool,
+    Vec<String>,
+    String,
+);
+
 fn walk_symbolic(
     law: &CallsContract,
     words: &[u32],
     offset: usize,
     targets: &crate::json::SmallMap<usize, String>,
-) -> Result<(Vec<String>, Vec<(String, SymVal, Vec<String>)>), WalkErr> {
+) -> Result<SymbolicWalkOut, WalkErr> {
     let (start, saved, restore, _) = layout(words)?;
     let mut init_d: crate::json::Regs<String> = crate::json::Regs::new();
     for i in 0..law.inputs.len() {
         init_d.insert(i as u32, format!("a{i}"));
     }
     let mut defs: Vec<String> = Vec::new();
-    let mut stack: Vec<(
-        usize,
-        crate::json::Regs<String>,
-        crate::json::Regs<SymX>,
-        bool,
-        Vec<String>,
-        String,
-    )> = vec![(start, init_d, crate::json::Regs::new(), true, Vec::new(), "true".into())];
+    let mut stack: Vec<SymbolicStackEntry> = vec![(
+        start,
+        init_d,
+        crate::json::Regs::new(),
+        true,
+        Vec::new(),
+        "true".into(),
+    )];
     let mut visited = crate::json::bset(0..start);
     let mut results: Vec<(String, SymVal, Vec<String>)> = Vec::new();
 
@@ -1018,9 +1046,7 @@ fn walk_symbolic(
             } else if matches!(w & 0xFF00_0000, 0xB400_0000 | 0xB500_0000) {
                 let v = match x.get(&rd).ok_or(WalkErr::MissingReg)? {
                     SymX::Bool(b) => b.clone(),
-                    SymX::Int(_) => {
-                        return Err(WalkErr::Invalid("need predicate result".into()))
-                    }
+                    SymX::Int(_) => return Err(WalkErr::Invalid("need predicate result".into())),
                 };
                 let distance = signed((w >> 5) & 0x7FFFF, 19);
                 if distance <= 0 {
@@ -1042,7 +1068,11 @@ fn walk_symbolic(
                 ));
                 guard = bind_call_def(&mut defs, format!("(and {guard} (not {jump}))"), "Bool");
             } else if matches!(op_ffe0, 0x1E6E_1000 | 0x1E7E_1000) {
-                let unit = if (w & (1 << 20)) != 0 { -1.0f64 } else { 1.0f64 };
+                let unit = if (w & (1 << 20)) != 0 {
+                    -1.0f64
+                } else {
+                    1.0f64
+                };
                 put(&mut d, fp_literal(unit.to_bits()))?;
             } else if op_e0fc == 0x1E60_2800 {
                 let a = d.get(&rn).ok_or(WalkErr::MissingReg)?;
@@ -1096,7 +1126,11 @@ fn walk_symbolic(
             } else if op_e0fc1f == 0x1E60_2000 {
                 let a = d.get(&rn).ok_or(WalkErr::MissingReg)?;
                 let b = d.get(&rm).ok_or(WalkErr::MissingReg)?;
-                less = Some(bind_call_def(&mut defs, crate::json::s2("fp.lt", &a, &b), "Bool"));
+                less = Some(bind_call_def(
+                    &mut defs,
+                    crate::json::s2("fp.lt", a, b),
+                    "Bool",
+                ));
             } else if op_ffe0 == 0x1A9F_57E0 {
                 if less.is_none() || rd > 17 {
                     return Err(WalkErr::Invalid("missing comparison".into()));
@@ -1244,7 +1278,11 @@ fn walk_concrete(
                 continue;
             }
         } else if matches!(op_ffe0, 0x1E6E_1000 | 0x1E7E_1000) {
-            let unit = if (w & (1 << 20)) != 0 { -1.0f64 } else { 1.0f64 };
+            let unit = if (w & (1 << 20)) != 0 {
+                -1.0f64
+            } else {
+                1.0f64
+            };
             put(&mut d, unit)?;
         } else if op_e0fc == 0x1E60_2800 {
             let a = *d.get(&rn).ok_or(WalkErr::MissingReg)?;
@@ -1316,7 +1354,11 @@ fn solve_calls(
     }
     for (name, spec) in &law.leaves {
         let domains = vec![FP; spec.inputs_len()].join(" ");
-        let range = if spec.abi() == "registers" { FP } else { "Bool" };
+        let range = if spec.abi() == "registers" {
+            FP
+        } else {
+            "Bool"
+        };
         q.push_str(&format!("(declare-fun call_{name} ({domains}) {range})\n"));
     }
     for d in defs {
@@ -1348,7 +1390,10 @@ fn solve_calls(
     Ok((None, ver))
 }
 
-fn bind(law: &CallsContract, image: &[u8]) -> Result<(crate::json::SmallMap<usize, String>, usize), String> {
+fn bind(
+    law: &CallsContract,
+    image: &[u8],
+) -> Result<(crate::json::SmallMap<usize, String>, usize), String> {
     let mut targets: crate::json::SmallMap<usize, String> = crate::json::SmallMap::new();
     let mut child_stack = 0usize;
     for (name, spec) in &law.leaves {
@@ -1460,7 +1505,9 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
         Ok(_) => return Err("corrupt frame accepted".into()),
     }
 
-    let exe_bytes = std::env::current_exe().and_then(fs::read).unwrap_or_default();
+    let exe_bytes = std::env::current_exe()
+        .and_then(fs::read)
+        .unwrap_or_default();
     let exe_hash = sha256_hex(&exe_bytes);
 
     // Substitute a different live argument in the first vector move.

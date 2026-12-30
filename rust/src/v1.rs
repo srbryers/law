@@ -201,7 +201,12 @@ fn tokenize_v1(s: &str) -> Result<Vec<Tok>, String> {
                 }
                 out.push(Tok::Ident(s[start..i].to_string()));
             }
-            other => return Err(format!("unsupported expression character '{}'", other as char)),
+            other => {
+                return Err(format!(
+                    "unsupported expression character '{}'",
+                    other as char
+                ))
+            }
         }
     }
     out.push(Tok::Eof);
@@ -377,7 +382,11 @@ impl V1Parser {
     }
 }
 
-fn parse_v1_expr(text: &str, scope: &crate::json::SmallMap<String, V1Type>, want: V1Type) -> Result<V1Expr, String> {
+fn parse_v1_expr(
+    text: &str,
+    scope: &crate::json::SmallMap<String, V1Type>,
+    want: V1Type,
+) -> Result<V1Expr, String> {
     if text.len() > MAX_EXPR_LEN {
         return Err("oversize expression".into());
     }
@@ -475,13 +484,24 @@ fn to_smt(e: &V1Expr, env: &BTreeMap<String, String>) -> String {
         V1Expr::Neg(x) => format!("(- {})", to_smt(x, env)),
         V1Expr::And(xs) => format!(
             "(and {})",
-            xs.iter().map(|x| to_smt(x, env)).collect::<Vec<_>>().join(" ")
+            xs.iter()
+                .map(|x| to_smt(x, env))
+                .collect::<Vec<_>>()
+                .join(" ")
         ),
         V1Expr::Or(xs) => format!(
             "(or {})",
-            xs.iter().map(|x| to_smt(x, env)).collect::<Vec<_>>().join(" ")
+            xs.iter()
+                .map(|x| to_smt(x, env))
+                .collect::<Vec<_>>()
+                .join(" ")
         ),
-        V1Expr::If(c, t, f) => format!("(ite {} {} {})", to_smt(c, env), to_smt(t, env), to_smt(f, env)),
+        V1Expr::If(c, t, f) => format!(
+            "(ite {} {} {})",
+            to_smt(c, env),
+            to_smt(t, env),
+            to_smt(f, env)
+        ),
         V1Expr::Bin(op, l, r) => {
             let sym = match op {
                 BinOp::Add => "+",
@@ -510,7 +530,10 @@ fn floor_div_mod(a: i128, b: i128) -> (i128, i128) {
 
 fn eval_v1(e: &V1Expr, vals: &crate::json::SmallMap<String, V1Val>) -> Result<V1Val, String> {
     match e {
-        V1Expr::Var(k) => vals.get(k).copied().ok_or_else(|| format!("missing value {k}")),
+        V1Expr::Var(k) => vals
+            .get(k)
+            .copied()
+            .ok_or_else(|| format!("missing value {k}")),
         V1Expr::Int(n) => Ok(V1Val::Int(*n)),
         V1Expr::Bool(b) => Ok(V1Val::Bool(*b)),
         V1Expr::Not(x) => match eval_v1(x, vals)? {
@@ -551,7 +574,9 @@ fn eval_v1(e: &V1Expr, vals: &crate::json::SmallMap<String, V1Val>) -> Result<V1
                 (BinOp::Add, V1Val::Int(a), V1Val::Int(b)) => Ok(V1Val::Int(a + b)),
                 (BinOp::Sub, V1Val::Int(a), V1Val::Int(b)) => Ok(V1Val::Int(a - b)),
                 (BinOp::Mul, V1Val::Int(a), V1Val::Int(b)) => Ok(V1Val::Int(a * b)),
-                (BinOp::FloorDiv, V1Val::Int(a), V1Val::Int(b)) => Ok(V1Val::Int(floor_div_mod(a, b).0)),
+                (BinOp::FloorDiv, V1Val::Int(a), V1Val::Int(b)) => {
+                    Ok(V1Val::Int(floor_div_mod(a, b).0))
+                }
                 (BinOp::Mod, V1Val::Int(a), V1Val::Int(b)) => Ok(V1Val::Int(floor_div_mod(a, b).1)),
                 (BinOp::Eq, a, b) => Ok(V1Val::Bool(a == b)),
                 (BinOp::Ne, a, b) => Ok(V1Val::Bool(a != b)),
@@ -680,13 +705,15 @@ impl LawV1 {
                             inputs.insert(key.to_string(), ty);
                         }
                         "state" => {
-                            let rhs = rhs_opt.ok_or_else(|| "state needs an initial value".to_string())?;
+                            let rhs = rhs_opt
+                                .ok_or_else(|| "state needs an initial value".to_string())?;
                             let e = parse_v1_expr(rhs, &crate::json::SmallMap::new(), ty)?;
                             let v = eval_v1(&e, &crate::json::SmallMap::new())?;
                             initial.insert(key.to_string(), v);
                         }
                         "output" => {
-                            let rhs = rhs_opt.ok_or_else(|| "output needs a definition".to_string())?;
+                            let rhs =
+                                rhs_opt.ok_or_else(|| "output needs a definition".to_string())?;
                             let e = parse_v1_expr(rhs, &base, ty)?;
                             outputs.insert(key.to_string(), e);
                         }
@@ -704,7 +731,10 @@ impl LawV1 {
                         .split_once(" = ")
                         .ok_or_else(|| "invalid rejection control".to_string())?;
                     let target = target_raw.trim();
-                    if !outputs.contains_key(target) || controls.contains_key(key) || !is_valid_name(key) {
+                    if !outputs.contains_key(target)
+                        || controls.contains_key(key)
+                        || !is_valid_name(key)
+                    {
                         return Err("invalid rejection control".into());
                     }
                     let e = parse_v1_expr(expr_raw.trim(), &base, types[target])?;
@@ -729,25 +759,47 @@ impl LawV1 {
                     if !initial.contains_key(key) || updates.contains_key(key) {
                         return Err("invalid update".into());
                     }
-                    updates.insert(key.to_string(), parse_v1_expr(rhs_raw.trim(), &types, types[key])?);
+                    updates.insert(
+                        key.to_string(),
+                        parse_v1_expr(rhs_raw.trim(), &types, types[key])?,
+                    );
                     return Ok(());
                 }
-                if checks.contains_key(key) || invariants.contains_key(key) || covers.contains_key(key) {
+                if checks.contains_key(key)
+                    || invariants.contains_key(key)
+                    || covers.contains_key(key)
+                {
                     return Err("duplicate predicate".into());
                 }
                 match decl {
                     "invariant" => {
-                        let mut st_scope: crate::json::SmallMap<String, V1Type> = crate::json::SmallMap::new();
+                        let mut st_scope: crate::json::SmallMap<String, V1Type> =
+                            crate::json::SmallMap::new();
                         for (k, v) in &initial {
-                            st_scope.insert(k.clone(), match v { V1Val::Int(_) => V1Type::Int, V1Val::Bool(_) => V1Type::Bool });
+                            st_scope.insert(
+                                k.clone(),
+                                match v {
+                                    V1Val::Int(_) => V1Type::Int,
+                                    V1Val::Bool(_) => V1Type::Bool,
+                                },
+                            );
                         }
-                        invariants.insert(key.to_string(), parse_v1_expr(rhs_raw.trim(), &st_scope, V1Type::Bool)?);
+                        invariants.insert(
+                            key.to_string(),
+                            parse_v1_expr(rhs_raw.trim(), &st_scope, V1Type::Bool)?,
+                        );
                     }
                     "cover" => {
-                        covers.insert(key.to_string(), parse_v1_expr(rhs_raw.trim(), &base, V1Type::Bool)?);
+                        covers.insert(
+                            key.to_string(),
+                            parse_v1_expr(rhs_raw.trim(), &base, V1Type::Bool)?,
+                        );
                     }
                     "check" => {
-                        checks.insert(key.to_string(), parse_v1_expr(rhs_raw.trim(), &types, V1Type::Bool)?);
+                        checks.insert(
+                            key.to_string(),
+                            parse_v1_expr(rhs_raw.trim(), &types, V1Type::Bool)?,
+                        );
                     }
                     _ => unreachable!(),
                 }
@@ -815,7 +867,7 @@ impl LawV1 {
                 V1Type::Int => "Int",
                 V1Type::Bool => "Bool",
             };
-            decls.push(crate::json::s2("declare-const", &v, &sort));
+            decls.push(crate::json::s2("declare-const", v, sort));
         }
         let init: Vec<String> = self
             .initial
@@ -823,7 +875,11 @@ impl LawV1 {
             .map(|(k, v)| format!("(= {} {})", before[k], v.to_smt()))
             .collect();
         let guards: Vec<String> = self.assume.iter().map(|a| to_smt(a, &before)).collect();
-        let prior: Vec<String> = self.invariants.values().map(|a| to_smt(a, &before)).collect();
+        let prior: Vec<String> = self
+            .invariants
+            .values()
+            .map(|a| to_smt(a, &before))
+            .collect();
 
         if self.exhaustive && !guards.is_empty() {
             return Err("exhaustive requires unrestricted inputs".into());
@@ -955,14 +1011,16 @@ impl LawV1 {
                 let typed = match (self.types[k], v) {
                     (V1Type::Bool, Json::Bool(b)) => V1Val::Bool(*b),
                     (V1Type::Int, Json::Int(iv)) => {
-                        if self.machine.is_some() && !(*iv >= -(1i128 << 63) && *iv < (1i128 << 63)) {
+                        if self.machine.is_some() && !(*iv >= -(1i128 << 63) && *iv < (1i128 << 63))
+                        {
                             return Err("outside i64".into());
                         }
                         V1Val::Int(*iv)
                     }
                     (V1Type::Int, Json::Num(n)) if n.is_finite() && n.fract() == 0.0 => {
                         let iv = *n as i128;
-                        if self.machine.is_some() && !(iv >= -(1i128 << 63) && iv < (1i128 << 63)) {
+                        if self.machine.is_some() && !(-(1i128 << 63)..(1i128 << 63)).contains(&iv)
+                        {
                             return Err("outside i64".into());
                         }
                         V1Val::Int(iv)
@@ -1029,7 +1087,9 @@ pub fn verify(path: &Path, trace: Option<&Path>, binary: Option<&Path>) -> Resul
     let source = std::str::from_utf8(&raw).map_err(|_| "invalid UTF-8 in law file".to_string())?;
     let spec = LawV1::parse(source)?;
     let (obligations, solver_ver) = spec.prove()?;
-    let exe_bytes = std::env::current_exe().and_then(fs::read).unwrap_or_default();
+    let exe_bytes = std::env::current_exe()
+        .and_then(fs::read)
+        .unwrap_or_default();
 
     let mut out = BTreeMap::new();
     out.insert("checker".into(), Json::Str(sha256_hex(&exe_bytes)));
@@ -1044,8 +1104,10 @@ pub fn verify(path: &Path, trace: Option<&Path>, binary: Option<&Path>) -> Resul
     out.insert("version".into(), Json::Num(1.0));
 
     if let Some(tp) = trace {
-        let tbytes = fs::read(tp).map_err(|e| format!("cannot read trace {}: {e}", tp.display()))?;
-        let tstr = std::str::from_utf8(&tbytes).map_err(|_| "invalid UTF-8 in trace".to_string())?;
+        let tbytes =
+            fs::read(tp).map_err(|e| format!("cannot read trace {}: {e}", tp.display()))?;
+        let tstr =
+            std::str::from_utf8(&tbytes).map_err(|_| "invalid UTF-8 in trace".to_string())?;
         let doc = json::parse_strict(tstr)?;
         let n = spec.replay(&doc)?;
         out.insert("implementation".into(), Json::Str("replayed".into()));
