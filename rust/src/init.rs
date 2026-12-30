@@ -200,14 +200,20 @@ fn build_rust_contract(dir: &Path, name: &str) -> String {
         out.push_str("sources cargo_toml = \"Cargo.toml\"\n\n");
         out.push_str("# Comment- and string-safe AST bans + text markers\n");
         out.push_str("forbid code_symbol no_unsafe_code  = \"unsafe\" in rust_src\n");
-        out.push_str("forbid call        no_stub_calls   = \"todo!\" | \"unimplemented!\" in rust_src\n");
-        out.push_str("forbid text        no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in rust_src\n\n");
+        out.push_str(
+            "forbid call        no_stub_calls   = \"todo!\" | \"unimplemented!\" in rust_src\n",
+        );
+        out.push_str(
+            "forbid text        no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in rust_src\n\n",
+        );
         out.push_str("# Baseline structural invariant with mandatory anti-vacuity reject\n");
         out.push_str("measure has_sources = count(rust_src) >= 1\n");
         out.push_str("reject has_sources: count(rust_src) = 0\n");
     } else {
         out.push_str("sources cargo_toml = \"Cargo.toml\"\n\n");
-        out.push_str("forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in cargo_toml\n\n");
+        out.push_str(
+            "forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in cargo_toml\n\n",
+        );
         out.push_str("measure has_sources = count(cargo_toml) >= 1\n");
         out.push_str("reject has_sources: count(cargo_toml) = 0\n");
     }
@@ -241,13 +247,17 @@ fn build_node_contract(dir: &Path, name: &str) -> String {
         out.push_str("# Comment- and string-safe AST bans + text markers\n");
         out.push_str("forbid code_symbol no_debugger     = \"debugger\" in app_src\n");
         out.push_str("forbid call        no_eval_calls   = \"eval\" in app_src\n");
-        out.push_str("forbid text        no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in app_src\n\n");
+        out.push_str(
+            "forbid text        no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in app_src\n\n",
+        );
         out.push_str("# Baseline structural invariant with mandatory anti-vacuity reject\n");
         out.push_str("measure has_sources = count(app_src) >= 1\n");
         out.push_str("reject has_sources: count(app_src) = 0\n");
     } else {
         out.push_str("sources pkg_manifest = \"package.json\"\n\n");
-        out.push_str("forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in pkg_manifest\n\n");
+        out.push_str(
+            "forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in pkg_manifest\n\n",
+        );
         out.push_str("measure has_sources = count(pkg_manifest) >= 1\n");
         out.push_str("reject has_sources: count(pkg_manifest) = 0\n");
     }
@@ -283,7 +293,9 @@ fn build_python_contract(dir: &Path, name: &str) -> String {
             "\"requirements.txt\""
         };
         out.push_str(&format!("sources py_manifest = {manifest}\n\n"));
-        out.push_str("forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in py_manifest\n\n");
+        out.push_str(
+            "forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in py_manifest\n\n",
+        );
         out.push_str("measure has_sources = count(py_manifest) >= 1\n");
         out.push_str("reject has_sources: count(py_manifest) = 0\n");
     }
@@ -303,22 +315,32 @@ fn build_swift_contract(dir: &Path, name: &str) -> String {
     if let Some(glob) = src_glob {
         out.push_str(&format!("sources swift_src = {glob}\n\n"));
         out.push_str("forbid text no_force_try    = \"try!\" in swift_src\n");
-        out.push_str("forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in swift_src\n\n");
+        out.push_str(
+            "forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in swift_src\n\n",
+        );
         out.push_str("measure has_sources = count(swift_src) >= 1\n");
         out.push_str("reject has_sources: count(swift_src) = 0\n");
     } else if dir.join("Package.swift").is_file() {
         out.push_str("sources swift_manifest = \"Package.swift\"\n\n");
-        out.push_str("forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in swift_manifest\n\n");
+        out.push_str(
+            "forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in swift_manifest\n\n",
+        );
         out.push_str("measure has_sources = count(swift_manifest) >= 1\n");
         out.push_str("reject has_sources: count(swift_manifest) = 0\n");
     } else if let Some(proj) = first_dir_with_suffix(dir, ".xcodeproj") {
-        out.push_str(&format!("sources xcode_proj = \"{proj}/project.pbxproj\"\n\n"));
-        out.push_str("forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in xcode_proj\n\n");
+        out.push_str(&format!(
+            "sources xcode_proj = \"{proj}/project.pbxproj\"\n\n"
+        ));
+        out.push_str(
+            "forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in xcode_proj\n\n",
+        );
         out.push_str("measure has_sources = count(xcode_proj) >= 1\n");
         out.push_str("reject has_sources: count(xcode_proj) = 0\n");
     } else {
         out.push_str("sources swift_src = \"contract.law\"\n\n");
-        out.push_str("forbid code_symbol no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in swift_src\n\n");
+        out.push_str(
+            "forbid code_symbol no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in swift_src\n\n",
+        );
         out.push_str("measure has_sources = count(swift_src) >= 1\n");
         out.push_str("reject has_sources: count(swift_src) = 0\n");
     }
@@ -348,19 +370,25 @@ fn build_generic_contract(dir: &Path, name: &str) -> String {
     let mut out = format!("law {name}\nabi contract\n\n");
     if has_any_file(dir, "src", true) {
         out.push_str("sources project_src = \"src/**/*\"\n\n");
-        out.push_str("forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in project_src\n\n");
+        out.push_str(
+            "forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in project_src\n\n",
+        );
         out.push_str("measure has_sources = count(project_src) >= 1\n");
         out.push_str("reject has_sources: count(project_src) = 0\n");
     } else if let Some(file) = find_non_contract_root_file(dir) {
         out.push_str(&format!("sources project_src = \"{file}\"\n\n"));
-        out.push_str("forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in project_src\n\n");
+        out.push_str(
+            "forbid text no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in project_src\n\n",
+        );
         out.push_str("measure has_sources = count(project_src) >= 1\n");
         out.push_str("reject has_sources: count(project_src) = 0\n");
     } else {
         // Empty directory: point at contract.law itself with AST-safe code_symbol forbid
         // so string literals inside contract.law do not self-match.
         out.push_str("sources project_src = \"contract.law\"\n\n");
-        out.push_str("forbid code_symbol no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in project_src\n\n");
+        out.push_str(
+            "forbid code_symbol no_todo_markers = \"FIXME_SKIP\" | \"XXX_HACK\" in project_src\n\n",
+        );
         out.push_str("measure has_sources = count(project_src) >= 1\n");
         out.push_str("reject has_sources: count(project_src) = 0\n");
     }
@@ -470,7 +498,12 @@ fn build_claude_settings() -> &'static str {
 "#
 }
 
-fn write_text_file(path: &Path, content: &str, force: bool, executable: bool) -> Result<bool, String> {
+fn write_text_file(
+    path: &Path,
+    content: &str,
+    force: bool,
+    executable: bool,
+) -> Result<bool, String> {
     if path.exists() && !force {
         return Ok(false);
     }
@@ -478,8 +511,7 @@ fn write_text_file(path: &Path, content: &str, force: bool, executable: bool) ->
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
     }
-    fs::write(path, content)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    fs::write(path, content).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     if executable {
         #[cfg(unix)]
         {
@@ -495,14 +527,12 @@ fn write_text_file(path: &Path, content: &str, force: bool, executable: bool) ->
     Ok(true)
 }
 
-pub fn run(
-    dir: &Path,
-    name: Option<&str>,
-    hooks: bool,
-    force: bool,
-) -> Result<InitResult, String> {
+pub fn run(dir: &Path, name: Option<&str>, hooks: bool, force: bool) -> Result<InitResult, String> {
     if !dir.exists() {
-        return Err(format!("target directory does not exist: {}", dir.display()));
+        return Err(format!(
+            "target directory does not exist: {}",
+            dir.display()
+        ));
     }
     if !dir.is_dir() {
         return Err(format!("target path is not a directory: {}", dir.display()));
@@ -586,7 +616,11 @@ mod tests {
         let rust_dir = temp_dir("rust");
         fs::write(rust_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
         fs::create_dir_all(rust_dir.join("src")).unwrap();
-        fs::write(rust_dir.join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        fs::write(
+            rust_dir.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
         let res = run(&rust_dir, None, false, false).unwrap();
         assert_eq!(res.stack, Stack::Rust);
         contract::verify(&res.contract_path, Some(&rust_dir), None, None, false).unwrap();
@@ -605,7 +639,11 @@ mod tests {
 
         // 3. Python
         let py_dir = temp_dir("py");
-        fs::write(py_dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(
+            py_dir.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n",
+        )
+        .unwrap();
         fs::write(py_dir.join("main.py"), "def greet():\n    return 'hi'\n").unwrap();
         let res = run(&py_dir, None, false, false).unwrap();
         assert_eq!(res.stack, Stack::Python);
@@ -614,7 +652,11 @@ mod tests {
 
         // 4. Swift
         let swift_dir = temp_dir("swift");
-        fs::write(swift_dir.join("Package.swift"), "// swift-tools-version:5.9\n").unwrap();
+        fs::write(
+            swift_dir.join("Package.swift"),
+            "// swift-tools-version:5.9\n",
+        )
+        .unwrap();
         fs::create_dir_all(swift_dir.join("Sources")).unwrap();
         fs::write(swift_dir.join("Sources/App.swift"), "let x = 1\n").unwrap();
         let res = run(&swift_dir, None, false, false).unwrap();

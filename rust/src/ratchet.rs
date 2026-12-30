@@ -115,9 +115,7 @@ fn format_expr(e: &Expr) -> String {
 fn format_expr_inner(e: &Expr, need_parens: bool) -> String {
     match e {
         Expr::Lit(Scalar::Num(_, raw)) => raw.clone(),
-        Expr::Lit(Scalar::Bool(b)) => {
-            if *b { "true" } else { "false" }.to_string()
-        }
+        Expr::Lit(Scalar::Bool(b)) => if *b { "true" } else { "false" }.to_string(),
         Expr::Lit(Scalar::Str(s)) => format!("{s:?}"),
         Expr::Var(name) => name.clone(),
         Expr::Not(inner) => format!("not {}", format_expr_inner(inner, true)),
@@ -192,9 +190,7 @@ fn format_expr_inner(e: &Expr, need_parens: bool) -> String {
 fn format_scalar(s: &Scalar) -> String {
     match s {
         Scalar::Num(_, raw) => raw.clone(),
-        Scalar::Bool(b) => {
-            if *b { "true" } else { "false" }.to_string()
-        }
+        Scalar::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         Scalar::Str(v) => format!("{v:?}"),
     }
 }
@@ -260,7 +256,9 @@ fn format_num_for_law(val: f64, op: CmpOp, old_bound: f64) -> Result<String, Str
         }
     }
 
-    Err(format!("cannot represent ratcheted value {val} as exact decimal"))
+    Err(format!(
+        "cannot represent ratcheted value {val} as exact decimal"
+    ))
 }
 
 fn json_measurements_to_vals(m: Option<&Json>) -> BTreeMap<String, Val> {
@@ -364,42 +362,96 @@ pub fn run(
             continue;
         }
         let vals = json_measurements_to_vals(live.measurements.get(key));
-        let parsed_cmp: Option<(CmpOp, &Expr, f64)> = match &spec.expr {
-            Expr::Cmp(op, lhs, rhs) => match (lhs.as_ref(), rhs.as_ref()) {
-                (_, Expr::Lit(Scalar::Num(bound, _))) => Some((*op, lhs.as_ref(), *bound)),
-                (Expr::Lit(Scalar::Num(bound, _)), _) => Some((flip_cmp(*op), rhs.as_ref(), *bound)),
-                _ => None,
-            },
-            _ => None,
-        };
-
-        let Some((op, lhs_expr, old_bound)) = parsed_cmp else {
-            unchanged.push(key.clone());
-            continue;
-        };
-
-        let live_val = match expr::eval(lhs_expr, &vals)? {
-            Val::Num(n) if n.is_finite() => n,
-            _ => {
-                unchanged.push(key.clone());
-                continue;
+        let tightened_expr: Option<(String, f64)> = match &spec.expr {
+            Expr::Cmp(op, lhs, rhs) => {
+                let parsed_cmp: Option<(CmpOp, &Expr, f64)> = match (lhs.as_ref(), rhs.as_ref()) {
+                    (_, Expr::Lit(Scalar::Num(bound, _))) => Some((*op, lhs.as_ref(), *bound)),
+                    (Expr::Lit(Scalar::Num(bound, _)), _) => {
+                        Some((flip_cmp(*op), rhs.as_ref(), *bound))
+                    }
+                    _ => None,
+                };
+                if let Some((op, lhs_expr, old_bound)) = parsed_cmp {
+                    match expr::eval(lhs_expr, &vals)? {
+                        Val::Num(live_val) if live_val.is_finite() => {
+                            let next = match op {
+                                CmpOp::Ge | CmpOp::Gt if live_val > old_bound => {
+                                    Some((CmpOp::Ge, live_val))
+                                }
+                                CmpOp::Le | CmpOp::Lt if live_val < old_bound => {
+                                    Some((CmpOp::Le, live_val))
+                                }
+                                _ => None,
+                            };
+                            if let Some((new_op, new_bound)) = next {
+                                let new_bound_str =
+                                    format_num_for_law(new_bound, new_op, old_bound)?;
+                                let lhs_str = format_expr(lhs_expr);
+                                Some((
+                                    format!("{lhs_str} {} {new_bound_str}", cmp_op_str(new_op)),
+                                    live_val,
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
             }
-        };
-
-        let new_op_and_bound: Option<(CmpOp, f64)> = match op {
-            CmpOp::Ge | CmpOp::Gt if live_val > old_bound => Some((CmpOp::Ge, live_val)),
-            CmpOp::Le | CmpOp::Lt if live_val < old_bound => Some((CmpOp::Le, live_val)),
+            // Conjunctive anti-vacuity + downward simplification ratchet:
+            // e.g. `universe_size(u) >= 1 and universe_size(u) <= 16` ->
+            // preserves `universe_size(u) >= 1` while tightening `<= 16` downward to `<= 12`!
+            Expr::And(items) => {
+                let mut rebuilt = Vec::with_capacity(items.len());
+                let mut any_tightened = false;
+                let mut tightened_live = 0.0_f64;
+                for item in items {
+                    if let Expr::Cmp(op, lhs, rhs) = item {
+                        let parsed = match (lhs.as_ref(), rhs.as_ref()) {
+                            (_, Expr::Lit(Scalar::Num(bound, _))) => {
+                                Some((*op, lhs.as_ref(), *bound))
+                            }
+                            (Expr::Lit(Scalar::Num(bound, _)), _) => {
+                                Some((flip_cmp(*op), rhs.as_ref(), *bound))
+                            }
+                            _ => None,
+                        };
+                        if let Some((cmp_op, lhs_expr, old_bound)) = parsed {
+                            if matches!(cmp_op, CmpOp::Le | CmpOp::Lt) {
+                                if let Val::Num(live_val) = expr::eval(lhs_expr, &vals)? {
+                                    if live_val.is_finite() && live_val < old_bound {
+                                        let new_bound_str =
+                                            format_num_for_law(live_val, CmpOp::Le, old_bound)?;
+                                        rebuilt.push(format!(
+                                            "{} <= {new_bound_str}",
+                                            format_expr(lhs_expr)
+                                        ));
+                                        any_tightened = true;
+                                        tightened_live = live_val;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    rebuilt.push(format_expr(item));
+                }
+                if any_tightened {
+                    Some((rebuilt.join(" and "), tightened_live))
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
 
-        let Some((new_op, new_bound)) = new_op_and_bound else {
+        let Some((new_expr_str, live_val)) = tightened_expr else {
             unchanged.push(key.clone());
             continue;
         };
-
-        let new_bound_str = format_num_for_law(new_bound, new_op, old_bound)?;
-        let lhs_str = format_expr(lhs_expr);
-        let new_expr_str = format!("{lhs_str} {} {new_bound_str}", cmp_op_str(new_op));
 
         let reject_map = base_contract
             .rejects
@@ -494,6 +546,28 @@ pub fn run(
             old_expr: old_parts.join(", "),
             new_expr: new_parts.join(", "),
             live_value: res.unfenced_count as f64,
+        });
+    }
+
+    // 4d. Auto-tighten `singularity` `max_count` downward when the codebase shrinks (`M < N`),
+    // preserving inherited anti-stuffing `max_lines` and `max_exports` via `extends`.
+    for (key, sspec) in &base_contract.singularities {
+        let Some(res) = live.singularity_results.get(key) else {
+            unchanged.push(key.clone());
+            continue;
+        };
+        if res.count >= sspec.max_count {
+            unchanged.push(key.clone());
+            continue;
+        }
+        body_lines.push(format!("singularity {key} on {}", sspec.universe));
+        body_lines.push(format!("    max_count {}", res.count));
+        body_lines.push(String::new());
+        tightened.push(TightenedRule {
+            key: format!("singularity:{key}"),
+            old_expr: format!("max_count {}", sspec.max_count),
+            new_expr: format!("max_count {}", res.count),
+            live_value: res.count as f64,
         });
     }
 

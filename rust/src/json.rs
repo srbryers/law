@@ -61,14 +61,22 @@ impl<K: Ord, V> SmallMap<K, V> {
     pub fn entry(&mut self, k: K) -> SmallEntry<'_, K, V> {
         match self.0.binary_search_by(|(ek, _)| ek.cmp(&k)) {
             Ok(idx) => SmallEntry::Occupied(&mut self.0[idx].1),
-            Err(idx) => SmallEntry::Vacant { vec: &mut self.0, idx, key: k },
+            Err(idx) => SmallEntry::Vacant {
+                vec: &mut self.0,
+                idx,
+                key: k,
+            },
         }
     }
 }
 
 pub enum SmallEntry<'a, K, V> {
     Occupied(&'a mut V),
-    Vacant { vec: &'a mut Vec<(K, V)>, idx: usize, key: K },
+    Vacant {
+        vec: &'a mut Vec<(K, V)>,
+        idx: usize,
+        key: K,
+    },
 }
 
 impl<'a, K, V> SmallEntry<'a, K, V> {
@@ -116,8 +124,8 @@ impl<K: Ord + std::borrow::Borrow<Q>, Q: Ord + ?Sized, V> std::ops::Index<&Q> fo
 }
 
 const REG_IDX: [u32; 32] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31,
 ];
 
 #[cfg_attr(test, derive(Debug))]
@@ -240,7 +248,6 @@ pub fn bset<T: Ord>(iter: impl IntoIterator<Item = T>) -> BTreeSet<T> {
     }
     s
 }
-
 
 #[inline(never)]
 pub fn s1(op: &str, a: &str) -> String {
@@ -466,7 +473,9 @@ impl<'a> Parser<'a> {
             match b {
                 b'"' => return Ok(out),
                 b'\\' => {
-                    let esc = self.peek().ok_or_else(|| "unterminated escape".to_string())?;
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| "unterminated escape".to_string())?;
                     self.pos += 1;
                     match esc {
                         b'"' => out.push('"'),
@@ -485,11 +494,14 @@ impl<'a> Parser<'a> {
                                 if !(0xDC00..=0xDFFF).contains(&low) {
                                     return Err("invalid surrogate pair".into());
                                 }
-                                let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch = char::from_u32(cp).ok_or_else(|| "invalid unicode".to_string())?;
+                                let cp = 0x10000
+                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                let ch = char::from_u32(cp)
+                                    .ok_or_else(|| "invalid unicode".to_string())?;
                                 out.push(ch);
                             } else {
-                                let ch = char::from_u32(code as u32).ok_or_else(|| "invalid unicode".to_string())?;
+                                let ch = char::from_u32(code as u32)
+                                    .ok_or_else(|| "invalid unicode".to_string())?;
                                 out.push(ch);
                             }
                         }

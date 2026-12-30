@@ -19,6 +19,8 @@
 | Single-family or failed blind reviews | `oracle` verifies distinct `ok` model families (`min_families`), freshness, and optional `max_spotted` |
 | Comment-only specs, umbrella dumps, or missing formal coverage | `universe` extracts closed-world entities in pure Rust; `complete` proves `U = M ⊔ W ⊔ G` with comment-stripped executable token & variant coverage, `max_fan_in`, solver receipts, per-entity no-downgrade, and automatic static + live anti-vacuity falsifications |
 | Async race conditions, short JS fallback timers, unfenced callbacks, and broken JS ↔ Native bridges | `extract async_races` and `extract bridge_pairs` discover timers, unfenced async writers, uncancelled React effects, and cross-boundary bridges; `race` blocks enforce timing bounds, teardown hooks, monotonic fences, exact-rational SMT `--against` monotonicity, and automatic synthetic-violation `race_self_test` |
+| Architectural sprawl & LLM monolith stuffing | Generic extractors (`files`, `exported_symbols`, `pattern_matches`) feed `singularity` ceilings (`max_count`, `max_lines`, `max_exports`) with SMT monotonicity, downward `law ratchet`, and structured offending-entity diagnostics |
+| Runtime UI geometry, clipping, or latency regressions | `trace` rules evaluate `max`, `min`, `count`, and `p95` assertions against `--trace <file.json>` (fail-closed on missing fields or violated bounds; reports `skipped (no --trace)` when omitted unless `--strict-trace` is passed) |
 
 ## Grammar
 
@@ -40,7 +42,15 @@ reject  <name>: <field_or_probe> = <literal> [, <field2> = <literal2> ...]
 
 oracle  <name> = "<path>" [fresh_after <dep>[, ...]] [min_families <N>] [max_spotted <M>]
 
-universe <name> = extract (files|rust_state_machines|ts_state_machines|swift_state_machines|sql_status_machines|async_races|bridge_pairs) from <sources> [| <sources2> ...]
+universe <name> = extract (files|exported_symbols|pattern_matches|rust_state_machines|ts_state_machines|swift_state_machines|sql_status_machines|async_races|bridge_pairs) from <sources> [| <sources2> ...] [matching "<regex>"]
+
+singularity <name> on <universe>
+    max_count <N>
+    [max_lines <L>]
+    [max_exports <E>]
+
+trace <name>
+    assert (max|min|count|p95)(<json.path>) (<=|<|>=|>|==|!=) <number>
 
 complete <name> on <universe>
     using <registry_json>
@@ -82,8 +92,8 @@ CARGO_TARGET_DIR=/path/to/repo cargo build --release --manifest-path rust/Cargo.
 # Static proof + Z3 monotonic ratchet chain (V9 => V8 => V7)
 law examples/pipeline_v2.law
 
-# Full workspace verification (freshness + AST forbids + receipts + PNG probes + blind oracle)
-law examples/pipeline_v2.law --root /path/to/repo --artifacts /path/to/artifacts --json
+# Full workspace verification + runtime trace invariants (add --strict-trace to require --trace)
+law examples/pipeline_v2.law --root /path/to/repo --artifacts /path/to/artifacts --trace /path/to/trace.json --strict-trace --json
 
 # Native Law v1 proof + trace replay
 law specs/budget.law --trace tests/budget.json

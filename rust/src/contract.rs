@@ -17,10 +17,13 @@ use crate::expr::{self, CmpOp, Expr, Kind, Scalar, Val};
 use crate::fast_smt;
 use crate::json::{self, Json};
 use crate::lexer::{self, LangStyle, LexKind};
+use crate::pattern::Pattern;
 use crate::png::RgbImage;
 use crate::races::{self, RaceAllowEntry, RaceEvalResult, RaceSpec, TimingBound, TimingRhs};
 use crate::sha256::sha256_hex;
-use crate::universe::{self, ExtractedUniverse, ExtractorKind};
+use crate::singularity::{self, SingularityEvalResult, SingularitySpec};
+use crate::trace::{self, TraceAgg, TraceAssertion, TraceEvalResult, TraceSpec};
+use crate::universe::{self, EntityMetrics, ExtractedUniverse, ExtractorKind};
 
 const MAX_CONTRACT_BYTES: usize = 65_536;
 const MAX_INHERITANCE_DEPTH: usize = 16;
@@ -107,6 +110,7 @@ pub struct CheckSpec {
 pub struct UniverseSpec {
     pub kind: ExtractorKind,
     pub sources: Vec<String>,
+    pub pattern: Option<String>,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -123,9 +127,60 @@ pub struct Contract {
     pub universes: crate::json::SmallMap<String, UniverseSpec>,
     pub completes: crate::json::SmallMap<String, CompleteSpec>,
     pub races: crate::json::SmallMap<String, RaceSpec>,
+    pub singularities: crate::json::SmallMap<String, SingularitySpec>,
+    pub traces: crate::json::SmallMap<String, TraceSpec>,
     pub forbids: crate::json::SmallMap<String, ForbidSpec>,
     pub checks: crate::json::SmallMap<String, CheckSpec>,
     pub rejects: BTreeMap<String, BTreeMap<String, Scalar>>,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+pub struct VerifyError {
+    pub message: String,
+    pub diagnostics: Option<Json>,
+}
+
+impl VerifyError {
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            diagnostics: None,
+        }
+    }
+
+    pub fn with_diagnostics(message: impl Into<String>, diagnostics: Json) -> Self {
+        Self {
+            message: message.into(),
+            diagnostics: Some(diagnostics),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut obj = BTreeMap::new();
+        obj.insert("ok".into(), Json::Bool(false));
+        obj.insert("error".into(), Json::Str(self.message.clone()));
+        if let Some(diag) = &self.diagnostics {
+            obj.insert("diagnostics".into(), diag.clone());
+        }
+        Json::Obj(obj)
+    }
+}
+
+impl From<String> for VerifyError {
+    fn from(message: String) -> Self {
+        Self::plain(message)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct VerifyOptions<'a> {
+    pub root: Option<&'a Path>,
+    pub artifacts: Option<&'a Path>,
+    pub against: Option<&'a Path>,
+    pub trace: Option<&'a Path>,
+    pub strict_trace: bool,
+    pub need_digests: bool,
 }
 
 fn is_valid_name(s: &str) -> bool {
@@ -238,13 +293,16 @@ fn parse_single_quoted_prefix(raw: &str) -> Result<(String, &str), String> {
     while pos < b.len() {
         if b[pos] == b'\\' && pos + 1 < b.len() {
             pos += 1;
-            s.push(match b[pos] {
-                b'n' => '\n',
-                b't' => '\t',
-                b'"' => '"',
-                b'\\' => '\\',
-                other => other as char,
-            });
+            match b[pos] {
+                b'n' => s.push('\n'),
+                b't' => s.push('\t'),
+                b'"' => s.push('"'),
+                b'\\' => s.push('\\'),
+                other => {
+                    s.push('\\');
+                    s.push(other as char);
+                }
+            }
             pos += 1;
         } else if b[pos] == b'"' {
             if s.is_empty() {
@@ -283,7 +341,12 @@ impl Contract {
             .map_err(|e| format!("cannot read contract {}: {e}", canon.display()))?;
         let mut seen = BTreeSet::new();
         seen.insert(canon.clone());
-        Self::parse(&raw, canon.parent().unwrap_or_else(|| Path::new(".")), &seen, 0)
+        Self::parse(
+            &raw,
+            canon.parent().unwrap_or_else(|| Path::new(".")),
+            &seen,
+            0,
+        )
     }
 
     fn parse(
@@ -308,9 +371,14 @@ impl Contract {
         let mut files: crate::json::SmallMap<String, ArtifactSpec> = crate::json::SmallMap::new();
         let mut images: crate::json::SmallMap<String, ArtifactSpec> = crate::json::SmallMap::new();
         let mut oracles: crate::json::SmallMap<String, OracleSpec> = crate::json::SmallMap::new();
-        let mut universes: crate::json::SmallMap<String, UniverseSpec> = crate::json::SmallMap::new();
-        let mut completes: crate::json::SmallMap<String, CompleteSpec> = crate::json::SmallMap::new();
+        let mut universes: crate::json::SmallMap<String, UniverseSpec> =
+            crate::json::SmallMap::new();
+        let mut completes: crate::json::SmallMap<String, CompleteSpec> =
+            crate::json::SmallMap::new();
         let mut races: crate::json::SmallMap<String, RaceSpec> = crate::json::SmallMap::new();
+        let mut singularities: crate::json::SmallMap<String, SingularitySpec> =
+            crate::json::SmallMap::new();
+        let mut traces: crate::json::SmallMap<String, TraceSpec> = crate::json::SmallMap::new();
         let mut forbids: crate::json::SmallMap<String, ForbidSpec> = crate::json::SmallMap::new();
         let mut checks: crate::json::SmallMap<String, CheckSpec> = crate::json::SmallMap::new();
         let mut rejects: BTreeMap<String, BTreeMap<String, Scalar>> = BTreeMap::new();
@@ -320,6 +388,8 @@ impl Contract {
         let mut saw_decl = false;
         let mut active_complete: Option<PendingComplete> = None;
         let mut active_race: Option<PendingRace> = None;
+        let mut active_singularity: Option<PendingSingularity> = None;
+        let mut active_trace: Option<PendingTrace> = None;
 
         for (idx, raw_line) in source.lines().enumerate() {
             let lineno = idx + 1;
@@ -349,6 +419,70 @@ impl Contract {
                     }
                     apply_race_clause(pr, &s)?;
                     return Ok(());
+                }
+                if let Some(ps) = active_singularity.as_mut() {
+                    if ps.braced {
+                        if s == "}" {
+                            let pending = active_singularity.take().unwrap();
+                            let pline = pending.lineno;
+                            finalize_singularity(pending, &parent, &mut singularities)
+                                .map_err(|e| format!("(singularity at line {pline}) {e}"))?;
+                            return Ok(());
+                        }
+                        if let Some(before_close) = s.strip_suffix('}') {
+                            let trimmed = before_close.trim();
+                            if !trimmed.is_empty() {
+                                apply_singularity_clause(ps, trimmed)?;
+                            }
+                            let pending = active_singularity.take().unwrap();
+                            let pline = pending.lineno;
+                            finalize_singularity(pending, &parent, &mut singularities)
+                                .map_err(|e| format!("(singularity at line {pline}) {e}"))?;
+                            return Ok(());
+                        }
+                        apply_singularity_clause(ps, &s)?;
+                        return Ok(());
+                    } else if is_singularity_clause_line(&s) {
+                        apply_singularity_clause(ps, &s)?;
+                        return Ok(());
+                    } else {
+                        let pending = active_singularity.take().unwrap();
+                        let pline = pending.lineno;
+                        finalize_singularity(pending, &parent, &mut singularities)
+                            .map_err(|e| format!("(singularity at line {pline}) {e}"))?;
+                    }
+                }
+                if let Some(pt) = active_trace.as_mut() {
+                    if pt.braced {
+                        if s == "}" {
+                            let pending = active_trace.take().unwrap();
+                            let pline = pending.lineno;
+                            finalize_trace(pending, &parent, &mut traces)
+                                .map_err(|e| format!("(trace at line {pline}) {e}"))?;
+                            return Ok(());
+                        }
+                        if let Some(before_close) = s.strip_suffix('}') {
+                            let trimmed = before_close.trim();
+                            if !trimmed.is_empty() {
+                                apply_trace_clause(pt, trimmed)?;
+                            }
+                            let pending = active_trace.take().unwrap();
+                            let pline = pending.lineno;
+                            finalize_trace(pending, &parent, &mut traces)
+                                .map_err(|e| format!("(trace at line {pline}) {e}"))?;
+                            return Ok(());
+                        }
+                        apply_trace_clause(pt, &s)?;
+                        return Ok(());
+                    } else if is_trace_clause_line(&s) {
+                        apply_trace_clause(pt, &s)?;
+                        return Ok(());
+                    } else {
+                        let pending = active_trace.take().unwrap();
+                        let pline = pending.lineno;
+                        finalize_trace(pending, &parent, &mut traces)
+                            .map_err(|e| format!("(trace at line {pline}) {e}"))?;
+                    }
                 }
                 if active_complete.is_some() && is_complete_clause_line(&s) {
                     apply_complete_clause(active_complete.as_mut().unwrap(), &s)?;
@@ -389,8 +523,12 @@ impl Contract {
                     if rel.is_empty() || rel.contains(char::is_whitespace) {
                         return Err("invalid extends path".into());
                     }
-                    let pfile = fs::canonicalize(base_dir.join(rel))
-                        .map_err(|_| format!("parent contract not found: {}", base_dir.join(rel).display()))?;
+                    let pfile = fs::canonicalize(base_dir.join(rel)).map_err(|_| {
+                        format!(
+                            "parent contract not found: {}",
+                            base_dir.join(rel).display()
+                        )
+                    })?;
                     if seen.contains(&pfile) {
                         return Err(format!("cyclic extends: {}", pfile.display()));
                     }
@@ -412,6 +550,8 @@ impl Contract {
                     universes = p.universes.clone();
                     completes = p.completes.clone();
                     races = p.races.clone();
+                    singularities = p.singularities.clone();
+                    traces = p.traces.clone();
                     forbids = p.forbids.clone();
                     checks = p.checks.clone();
                     rejects = p.rejects.clone();
@@ -551,9 +691,9 @@ impl Contract {
                                 }
                                 "min_families" => {
                                     i += 1;
-                                    let v = toks
-                                        .get(i)
-                                        .ok_or_else(|| "expected integer after min_families".to_string())?;
+                                    let v = toks.get(i).ok_or_else(|| {
+                                        "expected integer after min_families".to_string()
+                                    })?;
                                     min_families = v
                                         .parse::<usize>()
                                         .map_err(|_| "min_families expects integer".to_string())?;
@@ -564,12 +704,12 @@ impl Contract {
                                 }
                                 "max_spotted" => {
                                     i += 1;
-                                    let v = toks
-                                        .get(i)
-                                        .ok_or_else(|| "expected integer after max_spotted".to_string())?;
-                                    let n = v
-                                        .parse::<i64>()
-                                        .map_err(|_| "max_spotted expects non-negative integer".to_string())?;
+                                    let v = toks.get(i).ok_or_else(|| {
+                                        "expected integer after max_spotted".to_string()
+                                    })?;
+                                    let n = v.parse::<i64>().map_err(|_| {
+                                        "max_spotted expects non-negative integer".to_string()
+                                    })?;
                                     if n < 0 {
                                         return Err("max_spotted must be >= 0".into());
                                     }
@@ -583,7 +723,9 @@ impl Contract {
                     if let Some(p) = &parent {
                         if let Some(po) = p.oracles.get(key) {
                             if !is_subset(&po.fresh_after, &deps) {
-                                return Err(format!("child cannot drop fresh_after on oracle {key}"));
+                                return Err(format!(
+                                    "child cannot drop fresh_after on oracle {key}"
+                                ));
                             }
                             if min_families < po.min_families {
                                 return Err(format!(
@@ -623,24 +765,49 @@ impl Contract {
                     if !is_valid_name(key) {
                         return Err(format!("invalid universe name {key:?}"));
                     }
-                    let after_extract = rhs
-                        .trim()
-                        .strip_prefix("extract ")
-                        .ok_or_else(|| {
-                            "universe requires `extract <kind> from <sources>`".to_string()
-                        })?;
-                    let (kind_raw, from_raw) = after_extract
-                        .split_once(" from ")
-                        .ok_or_else(|| {
+                    let after_extract = rhs.trim().strip_prefix("extract ").ok_or_else(|| {
+                        "universe requires `extract <kind> from <sources>`".to_string()
+                    })?;
+                    let (kind_raw, from_raw) =
+                        after_extract.split_once(" from ").ok_or_else(|| {
                             "universe requires `extract <kind> from <sources>`".to_string()
                         })?;
                     let kind = ExtractorKind::parse(kind_raw.trim()).ok_or_else(|| {
                         format!(
-                            "unknown universe extractor {:?} (expected files, rust_state_machines, ts_state_machines, swift_state_machines, sql_status_machines, async_races, or bridge_pairs)",
+                            "unknown universe extractor {:?} (expected files, exported_symbols, pattern_matches, rust_state_machines, ts_state_machines, swift_state_machines, sql_status_machines, async_races, or bridge_pairs)",
                             kind_raw.trim()
                         )
                     })?;
-                    let src_names: Vec<String> = from_raw
+                    let (sources_raw, pattern) = if let Some((s_part, m_part)) =
+                        from_raw.split_once(" matching ")
+                    {
+                        let (pat_str, rem) = parse_single_quoted_prefix(m_part)?;
+                        if !rem.is_empty() {
+                            return Err(format!(
+                                "unexpected trailing tokens after matching pattern in universe {key}: {rem:?}"
+                            ));
+                        }
+                        if !matches!(
+                            kind,
+                            ExtractorKind::ExportedSymbols | ExtractorKind::PatternMatches
+                        ) {
+                            return Err(format!(
+                                "universe {key}: `matching` is only supported for exported_symbols and pattern_matches"
+                            ));
+                        }
+                        Pattern::compile(&pat_str).map_err(|e| {
+                            format!("universe {key}: invalid matching regex {pat_str:?}: {e}")
+                        })?;
+                        (s_part, Some(pat_str))
+                    } else {
+                        if kind == ExtractorKind::PatternMatches {
+                            return Err(format!(
+                                "universe {key} (pattern_matches): requires `matching \"<pattern>\"`"
+                            ));
+                        }
+                        (from_raw, None)
+                    };
+                    let src_names: Vec<String> = sources_raw
                         .split('|')
                         .map(str::trim)
                         .filter(|x| !x.is_empty())
@@ -651,7 +818,9 @@ impl Contract {
                     }
                     for sn in &src_names {
                         if !is_valid_name(sn) {
-                            return Err(format!("invalid source set name {sn:?} in universe {key}"));
+                            return Err(format!(
+                                "invalid source set name {sn:?} in universe {key}"
+                            ));
                         }
                     }
                     if let Some(p) = &parent {
@@ -661,6 +830,12 @@ impl Contract {
                                     "child cannot change extractor kind of inherited universe {key} ({} -> {})",
                                     pu.kind.as_str(),
                                     kind.as_str()
+                                ));
+                            }
+                            if pu.pattern != pattern {
+                                return Err(format!(
+                                    "child cannot change matching pattern of inherited universe {key} ({:?} -> {:?})",
+                                    pu.pattern, pattern
                                 ));
                             }
                             if !is_subset(&pu.sources, &src_names) {
@@ -676,8 +851,50 @@ impl Contract {
                         UniverseSpec {
                             kind,
                             sources: src_names,
+                            pattern,
                         },
                     );
+                    return Ok(());
+                }
+
+                if let Some(rest) = s.strip_prefix("singularity ") {
+                    let ((key, uni), inline_tail, braced, closed) = split_singularity_header(rest)?;
+                    let base_override = singularities.get(&key).cloned();
+                    let mut pending =
+                        PendingSingularity::new(lineno, key, uni, braced, base_override)?;
+                    if !inline_tail.is_empty() {
+                        for stmt in inline_tail.split(';') {
+                            let st = stmt.trim();
+                            if !st.is_empty() {
+                                apply_singularity_clause(&mut pending, st)?;
+                            }
+                        }
+                    }
+                    if closed {
+                        finalize_singularity(pending, &parent, &mut singularities)?;
+                    } else {
+                        active_singularity = Some(pending);
+                    }
+                    return Ok(());
+                }
+
+                if let Some(rest) = s.strip_prefix("trace ") {
+                    let (key, inline_tail, braced, closed) = split_trace_header(rest)?;
+                    let base_override = traces.get(&key).cloned();
+                    let mut pending = PendingTrace::new(lineno, key, braced, base_override);
+                    if !inline_tail.is_empty() {
+                        for stmt in inline_tail.split(';') {
+                            let st = stmt.trim();
+                            if !st.is_empty() {
+                                apply_trace_clause(&mut pending, st)?;
+                            }
+                        }
+                    }
+                    if closed {
+                        finalize_trace(pending, &parent, &mut traces)?;
+                    } else {
+                        active_trace = Some(pending);
+                    }
                     return Ok(());
                 }
 
@@ -719,10 +936,9 @@ impl Contract {
                         .ok_or_else(|| "invalid forbid declaration".to_string())?;
                     let mode = ForbidMode::parse(mode_str.trim())
                         .ok_or_else(|| format!("unknown forbid mode {mode_str:?}"))?;
-                    let (lhs, rhs) = after_mode
-                        .trim_start()
-                        .split_once('=')
-                        .ok_or_else(|| "expected `forbid <mode> <name> = \"...\" in <sources>`".to_string())?;
+                    let (lhs, rhs) = after_mode.trim_start().split_once('=').ok_or_else(|| {
+                        "expected `forbid <mode> <name> = \"...\" in <sources>`".to_string()
+                    })?;
                     let key = lhs.trim();
                     if !is_valid_name(key) {
                         return Err(format!("invalid forbid name {key:?}"));
@@ -761,8 +977,15 @@ impl Contract {
                     return Ok(());
                 }
 
-                if let Some(rest) = s.strip_prefix("measure ").or_else(|| s.strip_prefix("ratchet ")) {
-                    let kind = if s.starts_with("measure ") { "measure" } else { "ratchet" };
+                if let Some(rest) = s
+                    .strip_prefix("measure ")
+                    .or_else(|| s.strip_prefix("ratchet "))
+                {
+                    let kind = if s.starts_with("measure ") {
+                        "measure"
+                    } else {
+                        "ratchet"
+                    };
                     let (lhs, rhs) = rest
                         .split_once('=')
                         .ok_or_else(|| format!("expected `{kind} <name> = <expr>`"))?;
@@ -770,14 +993,19 @@ impl Contract {
                     if !is_valid_name(key) {
                         return Err(format!("invalid check name {key:?}"));
                     }
-                    raw_checks.push((lineno, kind.to_string(), key.to_string(), rhs.trim().to_string()));
+                    raw_checks.push((
+                        lineno,
+                        kind.to_string(),
+                        key.to_string(),
+                        rhs.trim().to_string(),
+                    ));
                     return Ok(());
                 }
 
                 if let Some(rest) = s.strip_prefix("reject ") {
-                    let (lhs, rhs) = rest
-                        .split_once(':')
-                        .ok_or_else(|| "expected `reject <name>: <field> = <literal>`".to_string())?;
+                    let (lhs, rhs) = rest.split_once(':').ok_or_else(|| {
+                        "expected `reject <name>: <field> = <literal>`".to_string()
+                    })?;
                     let key = lhs.trim();
                     if !is_valid_name(key) {
                         return Err(format!("invalid reject target {key:?}"));
@@ -804,6 +1032,29 @@ impl Contract {
             let ln = pending.lineno;
             finalize_complete(pending, &parent, &mut completes)
                 .map_err(|e| format!("line {ln}: {e}"))?;
+        }
+
+        if let Some(pending) = active_singularity.take() {
+            if pending.braced {
+                return Err(format!(
+                    "line {}: unterminated `singularity {}` block (missing closing '}}')",
+                    pending.lineno, pending.name
+                ));
+            }
+            let ln = pending.lineno;
+            finalize_singularity(pending, &parent, &mut singularities)
+                .map_err(|e| format!("line {ln}: {e}"))?;
+        }
+
+        if let Some(pending) = active_trace.take() {
+            if pending.braced {
+                return Err(format!(
+                    "line {}: unterminated `trace {}` block (missing closing '}}')",
+                    pending.lineno, pending.name
+                ));
+            }
+            let ln = pending.lineno;
+            finalize_trace(pending, &parent, &mut traces).map_err(|e| format!("line {ln}: {e}"))?;
         }
 
         let name = name.ok_or_else(|| "missing `law <Name>` header".to_string())?;
@@ -863,7 +1114,10 @@ impl Contract {
         let mut universe_to_complete: BTreeMap<String, String> = BTreeMap::new();
         for (k, cspec) in &completes {
             if !universes.contains_key(&cspec.universe) {
-                return Err(format!("complete {k}: unknown universe {:?}", cspec.universe));
+                return Err(format!(
+                    "complete {k}: unknown universe {:?}",
+                    cspec.universe
+                ));
             }
             if !jsons.contains_key(&cspec.registry) {
                 return Err(format!(
@@ -932,6 +1186,15 @@ impl Contract {
             }
         }
 
+        for (k, sspec) in &singularities {
+            if !universes.contains_key(&sspec.universe) {
+                return Err(format!(
+                    "singularity {k}: unknown universe {:?}",
+                    sspec.universe
+                ));
+            }
+        }
+
         let json_names = crate::json::bset(jsons.keys().cloned());
         let count_names = crate::json::bset(sources.keys().chain(files.keys()).cloned());
         let image_names = crate::json::bset(images.keys().cloned());
@@ -979,7 +1242,9 @@ impl Contract {
                 // Normalize spaces inside probe calls like `pixel_rmse(a, b)` -> `pixel_rmse(a,b)`
                 let field = normalize_reject_field(field_raw.trim());
                 let expected_kind = chk.vars.get(&field).ok_or_else(|| {
-                    format!("line {lineno}: reject field {field:?} is not referenced in check {key:?}")
+                    format!(
+                        "line {lineno}: reject field {field:?} is not referenced in check {key:?}"
+                    )
                 })?;
                 let val = expr::parse_scalar_literal(val_raw.trim())
                     .map_err(|e| format!("line {lineno}: {e}"))?;
@@ -1003,9 +1268,11 @@ impl Contract {
             && oracles.is_empty()
             && completes.is_empty()
             && races.is_empty()
+            && singularities.is_empty()
+            && traces.is_empty()
         {
             return Err(
-                "contract must declare at least one forbid, measure, ratchet, oracle, complete, or race"
+                "contract must declare at least one forbid, measure, ratchet, oracle, complete, race, singularity, or trace"
                     .into(),
             );
         }
@@ -1033,6 +1300,8 @@ impl Contract {
             universes,
             completes,
             races,
+            singularities,
+            traces,
             forbids,
             checks,
             rejects,
@@ -1048,7 +1317,10 @@ impl Contract {
         chain
     }
 
-    pub fn prove_static(&self, baseline: Option<&Contract>) -> Result<(Vec<String>, String), String> {
+    pub fn prove_static(
+        &self,
+        baseline: Option<&Contract>,
+    ) -> Result<(Vec<String>, String), String> {
         let mut obligations = Vec::new();
 
         // 1. Self-falsify every forbid matcher (and verify comment-safety on lexed modes)
@@ -1056,12 +1328,17 @@ impl Contract {
             for pat in &spec.patterns {
                 let sample = synthetic_violation(spec.mode, pat);
                 if spec.mode.is_lexed() {
-                    if forbid_matches_lexed(spec.mode, pat, &sample, LangStyle::RustSwift).is_none() {
+                    if forbid_matches_lexed(spec.mode, pat, &sample, LangStyle::RustSwift).is_none()
+                    {
                         return Err(format!("forbid {key}: self-test failed for {pat:?}"));
                     }
                     let comment_only = format!("// {sample}\n");
-                    if forbid_matches_lexed(spec.mode, pat, &comment_only, LangStyle::RustSwift).is_some() {
-                        return Err(format!("forbid {key}: comment-isolation self-test failed for {pat:?}"));
+                    if forbid_matches_lexed(spec.mode, pat, &comment_only, LangStyle::RustSwift)
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "forbid {key}: comment-isolation self-test failed for {pat:?}"
+                        ));
                     }
                 } else if !forbid_matches_line(spec.mode, pat, &sample) {
                     return Err(format!("forbid {key}: self-test failed for {pat:?}"));
@@ -1084,6 +1361,20 @@ impl Contract {
             obligations.push(format!("race_self_test {key}"));
         }
 
+        // 1d. Exact-rational SMT bound checks + anti-stuffing self-tests for every `singularity` rule
+        for (key, sspec) in &self.singularities {
+            singularity::prove_singularity_static_smt(key, sspec)?;
+            obligations.push(format!("singularity_smt {key}"));
+            singularity::run_static_self_test(key, sspec)?;
+            obligations.push(format!("singularity_self_test {key}"));
+        }
+
+        // 1e. Exact-rational SMT satisfiability checks for every `trace` rule
+        for (key, tspec) in &self.traces {
+            trace::prove_trace_static_smt(key, tspec)?;
+            obligations.push(format!("trace_smt {key}"));
+        }
+
         // 2. Collect Z3 jobs only when the exact-rational fast prover cannot certify them
         let mut jobs: Vec<(String, BTreeMap<String, Kind>, Vec<String>, &'static str)> = Vec::new();
         for (key, spec) in &self.checks {
@@ -1092,10 +1383,16 @@ impl Contract {
             } else {
                 let env = make_env(&spec.vars);
                 let pred = expr::to_smt(&spec.expr, &env)?;
-                jobs.push((format!("satisfiable {key}"), spec.vars.clone(), vec![pred], "sat"));
+                jobs.push((
+                    format!("satisfiable {key}"),
+                    spec.vars.clone(),
+                    vec![pred],
+                    "sat",
+                ));
             }
 
-            if fast_smt::prove_reject_sat(&spec.expr, &spec.vars, &self.rejects[key]) == Some(true) {
+            if fast_smt::prove_reject_sat(&spec.expr, &spec.vars, &self.rejects[key]) == Some(true)
+            {
                 obligations.push(format!("reject_static {key}"));
             } else {
                 let env = make_env(&spec.vars);
@@ -1105,7 +1402,12 @@ impl Contract {
                     mut_terms.push(format!("(= {} {})", env[field], val.to_smt()?));
                 }
                 mut_terms.push(crate::json::s1("not", &pred));
-                jobs.push((format!("reject_static {key}"), spec.vars.clone(), mut_terms, "sat"));
+                jobs.push((
+                    format!("reject_static {key}"),
+                    spec.vars.clone(),
+                    mut_terms,
+                    "sat",
+                ));
             }
         }
 
@@ -1156,6 +1458,12 @@ impl Contract {
                         cu.kind.as_str()
                     ));
                 }
+                if cu.pattern != pu.pattern {
+                    return Err(format!(
+                        "{tag}: changed matching pattern of universe {ukey:?} ({:?} -> {:?})",
+                        pu.pattern, cu.pattern
+                    ));
+                }
                 if !is_subset(&pu.sources, &cu.sources) {
                     return Err(format!(
                         "{tag}: narrowed universe {ukey:?} (dropped {:?})",
@@ -1179,6 +1487,22 @@ impl Contract {
                     .ok_or_else(|| format!("{tag}: dropped race {rkey:?}"))?;
                 races::check_race_monotonicity(rkey, pr, cr, &tag)?;
                 obligations.push(format!("monotonic_race {rkey} ({tag})"));
+            }
+            for (skey, ps) in &prev.singularities {
+                let cs = self
+                    .singularities
+                    .get(skey)
+                    .ok_or_else(|| format!("{tag}: dropped singularity {skey:?}"))?;
+                singularity::check_singularity_monotonicity(skey, ps, cs, &tag)?;
+                obligations.push(format!("monotonic_singularity {skey} ({tag})"));
+            }
+            for (tkey, pt) in &prev.traces {
+                let ct = self
+                    .traces
+                    .get(tkey)
+                    .ok_or_else(|| format!("{tag}: dropped trace {tkey:?}"))?;
+                trace::check_trace_monotonicity(tkey, pt, ct, &tag)?;
+                obligations.push(format!("monotonic_trace {tkey} ({tag})"));
             }
             for (akey, pspec) in &prev.jsons {
                 let cspec = self
@@ -1284,7 +1608,8 @@ impl Contract {
                     jobs.len()
                 ));
             }
-            for ((label, vars, terms, expected), raw_status) in jobs.into_iter().zip(answers.iter()) {
+            for ((label, vars, terms, expected), raw_status) in jobs.into_iter().zip(answers.iter())
+            {
                 let status = raw_status.trim();
                 if status != expected {
                     let mut detail = status.to_string();
@@ -1318,7 +1643,8 @@ impl Contract {
         root: &Path,
         artifacts: Option<&Path>,
     ) -> Result<LiveReport, String> {
-        self.evaluate_workspace_with_baseline(root, artifacts, None)
+        self.evaluate_workspace_detailed(root, artifacts, None, None, false)
+            .map_err(|e| e.message)
     }
 
     pub fn evaluate_workspace_with_baseline(
@@ -1327,6 +1653,18 @@ impl Contract {
         artifacts: Option<&Path>,
         baseline_contract: Option<&Contract>,
     ) -> Result<LiveReport, String> {
+        self.evaluate_workspace_detailed(root, artifacts, baseline_contract, None, false)
+            .map_err(|e| e.message)
+    }
+
+    pub fn evaluate_workspace_detailed(
+        &self,
+        root: &Path,
+        artifacts: Option<&Path>,
+        baseline_contract: Option<&Contract>,
+        trace_path: Option<&Path>,
+        strict_trace: bool,
+    ) -> Result<LiveReport, VerifyError> {
         let canon_root = fs::canonicalize(root)
             .map_err(|e| format!("cannot resolve --root {}: {e}", root.display()))?;
         let mut obligations = Vec::new();
@@ -1349,7 +1687,7 @@ impl Contract {
                 }
             }
             if matched.is_empty() {
-                return Err(format!("sources {name}: matched 0 files ({globs:?})"));
+                return Err(format!("sources {name}: matched 0 files ({globs:?})").into());
             }
             let list: Vec<PathBuf> = matched.into_iter().collect();
             let digest = digest_file_set_cached(&list, &mut source_bytes)?;
@@ -1363,7 +1701,7 @@ impl Contract {
         for (name, spec) in &self.files {
             let list = expand_glob(&spec.path, root, artifacts)?;
             if list.is_empty() {
-                return Err(format!("files {name}: matched 0 files ({})", spec.path));
+                return Err(format!("files {name}: matched 0 files ({})", spec.path).into());
             }
             let digest = digest_file_set(&list)?;
             let mut entry = BTreeMap::new();
@@ -1475,7 +1813,8 @@ impl Contract {
                             newest_p.display(),
                             delta.as_secs_f64(),
                             oldest_p.display()
-                        ));
+                        )
+                        .into());
                     }
                 }
                 obligations.push(format!("fresh {name} after {dep}"));
@@ -1598,15 +1937,25 @@ impl Contract {
                 }
             }
             let file_list: Vec<PathBuf> = merged_files.into_iter().collect();
-            let extracted = universe::extract_universe(
+            let compiled_pat = match &uspec.pattern {
+                Some(p) => Some(Pattern::compile(p)?),
+                None => None,
+            };
+            let allow_empty = self.universe_allows_empty(uname);
+            let extracted = universe::extract_universe_with_options(
                 uname,
                 uspec.kind,
+                compiled_pat.as_ref(),
+                allow_empty,
                 &file_list,
                 &source_bytes,
                 &canon_root,
             )?;
             let mut u_meta = BTreeMap::new();
             u_meta.insert("extractor".into(), Json::Str(uspec.kind.as_str().into()));
+            if let Some(p) = &uspec.pattern {
+                u_meta.insert("matching".into(), Json::Str(p.clone()));
+            }
             u_meta.insert("count".into(), Json::Num(extracted.entities.len() as f64));
             u_meta.insert("sha256".into(), Json::Str(extracted.digest.clone()));
             artifact_digests.insert(format!("universe:{uname}"), Json::Obj(u_meta));
@@ -1646,9 +1995,9 @@ impl Contract {
         let mut universe_complete_results: BTreeMap<String, CompleteEvalResult> = BTreeMap::new();
 
         for (cname, cspec) in &self.completes {
-            let uni = extracted_universes
-                .get(&cspec.universe)
-                .ok_or_else(|| format!("complete {cname}: missing universe {:?}", cspec.universe))?;
+            let uni = extracted_universes.get(&cspec.universe).ok_or_else(|| {
+                format!("complete {cname}: missing universe {:?}", cspec.universe)
+            })?;
             let reg_doc = json_docs
                 .get(&cspec.registry)
                 .ok_or_else(|| format!("complete {cname}: missing json {:?}", cspec.registry))?;
@@ -1662,10 +2011,7 @@ impl Contract {
                     spec_token_cache.insert(sp_name.clone(), idx);
                 }
             }
-            let spec_tokens_ref = cspec
-                .specs
-                .as_ref()
-                .and_then(|sp| spec_token_cache.get(sp));
+            let spec_tokens_ref = cspec.specs.as_ref().and_then(|sp| spec_token_cache.get(sp));
 
             let parsed_receipts = match &cspec.receipt {
                 Some(rc_name) => {
@@ -1744,6 +2090,53 @@ impl Contract {
             race_results.insert(rname.clone(), eval_res);
         }
 
+        // 3d. Evaluate `singularity` ceiling & anti-stuffing rules + live injection falsification (Law v2.3)
+        let mut fallback_file_metrics: Option<BTreeMap<String, EntityMetrics>> = None;
+        let mut singularities_json: BTreeMap<String, Json> = BTreeMap::new();
+        let mut singularity_results: BTreeMap<String, SingularityEvalResult> = BTreeMap::new();
+        for (sname, sspec) in &self.singularities {
+            let uni = extracted_universes.get(&sspec.universe).ok_or_else(|| {
+                format!("singularity {sname}: missing universe {:?}", sspec.universe)
+            })?;
+            let needs_fallback = uni.entities.values().any(|sig| sig.metrics.is_none());
+            if needs_fallback && fallback_file_metrics.is_none() {
+                let mut fmetrics = BTreeMap::new();
+                for (path, bytes) in &source_bytes {
+                    if let Ok(text) = std::str::from_utf8(bytes) {
+                        let rel = universe::normalize_rel_path(path, &canon_root);
+                        fmetrics.insert(rel, universe::compute_file_metrics(path, text));
+                    }
+                }
+                fallback_file_metrics = Some(fmetrics);
+            }
+            let eval_res = singularity::evaluate_singularity(
+                sname,
+                sspec,
+                uni,
+                fallback_file_metrics.as_ref(),
+            )
+            .map_err(|viol| VerifyError::with_diagnostics(viol.message, viol.result.to_json()))?;
+            obligations.push(format!("singularity {sname}"));
+
+            singularity::run_live_injection_falsification(
+                sname,
+                sspec,
+                uni,
+                fallback_file_metrics.as_ref(),
+            )?;
+            obligations.push(format!("singularity_reject_live {sname}"));
+
+            singularities_json.insert(sname.clone(), eval_res.to_json());
+            singularity_results.insert(sname.clone(), eval_res);
+        }
+
+        // 3e. Evaluate runtime `--trace <json>` invariant rules (Law v2.3)
+        let (traces_json, trace_obs, trace_art) = self.evaluate_traces(trace_path, strict_trace)?;
+        obligations.extend(trace_obs);
+        if let Some((k, v)) = trace_art {
+            artifact_digests.insert(k, v);
+        }
+
         // 4. Evaluate measures & ratchets + live reject anti-vacuity mutations
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (k, v) in &source_files {
@@ -1779,13 +2172,14 @@ impl Contract {
             let vals = extract_values(&spec.vars, &json_docs, &counts, &probe_vals)?;
             let ok = match expr::eval(&spec.expr, &vals)? {
                 Val::Bool(b) => b,
-                _ => return Err(format!("check {key} did not evaluate to bool")),
+                _ => return Err(format!("check {key} did not evaluate to bool").into()),
             };
             if !ok {
                 return Err(format!(
                     "{} {key} failed: {} with {:?}",
                     spec.kind, spec.expr_src, vals
-                ));
+                )
+                .into());
             }
             let mut m_obj = BTreeMap::new();
             for (vk, vv) in &vals {
@@ -1806,7 +2200,10 @@ impl Contract {
             let mut mut_counts = counts.clone();
             let mut mut_probes = probe_vals.clone();
             for (field, bad_val) in &self.rejects[key] {
-                if let Some(target) = field.strip_prefix("count(").and_then(|s| s.strip_suffix(')')) {
+                if let Some(target) = field
+                    .strip_prefix("count(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
                     if let Scalar::Num(n, _) = bad_val {
                         mut_counts.insert(target.to_string(), (*n).max(0.0) as usize);
                     }
@@ -1827,13 +2224,14 @@ impl Contract {
             let mut_vals = extract_values(&spec.vars, &mut_docs, &mut_counts, &mut_probes)?;
             let mut_ok = match expr::eval(&spec.expr, &mut_vals)? {
                 Val::Bool(b) => b,
-                _ => return Err(format!("reject_live {key} did not evaluate to bool")),
+                _ => return Err(format!("reject_live {key} did not evaluate to bool").into()),
             };
             if mut_ok {
                 return Err(format!(
                     "reject_live {key} failed: mutated receipt {:?} still passed {}",
                     mut_vals, spec.expr_src
-                ));
+                )
+                .into());
             }
             obligations.push(format!("reject_live {key}"));
         }
@@ -1879,7 +2277,8 @@ impl Contract {
                     fam_list.len(),
                     fam_list,
                     spec.min_families
-                ));
+                )
+                .into());
             }
             let spotted = match obj.get("spotted_count") {
                 Some(Json::Int(i)) => Some(*i as i64),
@@ -1892,7 +2291,8 @@ impl Contract {
                 if s_val > max_s {
                     return Err(format!(
                         "oracle {key}: spotted_count {s_val} exceeds max_spotted {max_s}"
-                    ));
+                    )
+                    .into());
                 }
             }
             let mut o_map = BTreeMap::new();
@@ -1928,9 +2328,161 @@ impl Contract {
             completeness_results,
             races: races_json,
             race_results,
+            singularities: singularities_json,
+            singularity_results,
+            traces: traces_json,
         })
     }
+
+    fn universe_allows_empty(&self, uname: &str) -> bool {
+        let mut has_zero_singularity = false;
+        for sspec in self.singularities.values() {
+            if sspec.universe == uname {
+                if sspec.max_count == 0 {
+                    has_zero_singularity = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        if !has_zero_singularity {
+            return false;
+        }
+        if self.completes.values().any(|c| c.universe == uname) {
+            return false;
+        }
+        if self.races.values().any(|r| r.universe == uname) {
+            return false;
+        }
+        true
+    }
+
+    fn evaluate_traces(
+        &self,
+        trace_path: Option<&Path>,
+        strict_trace: bool,
+    ) -> Result<TraceBatchOutput, VerifyError> {
+        let mut traces_json = BTreeMap::new();
+        let mut obligations = Vec::new();
+        if self.traces.is_empty() {
+            return Ok((traces_json, obligations, None));
+        }
+
+        let Some(tp) = trace_path else {
+            if strict_trace {
+                let names: Vec<&str> = self.traces.keys().map(String::as_str).collect();
+                return Err(VerifyError::plain(format!(
+                    "trace rule(s) {:?} require --trace <json> (--strict-trace)",
+                    names
+                )));
+            }
+            for tname in self.traces.keys() {
+                let skipped = TraceEvalResult::skipped(tname);
+                traces_json.insert(tname.clone(), skipped.to_json());
+            }
+            return Ok((traces_json, obligations, None));
+        };
+
+        let bytes =
+            fs::read(tp).map_err(|e| format!("cannot read --trace {}: {e}", tp.display()))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| format!("invalid UTF-8 in --trace {}", tp.display()))?;
+        let doc = json::parse_strict(text)
+            .map_err(|e| format!("invalid JSON in --trace {}: {e}", tp.display()))?;
+
+        let mut art = BTreeMap::new();
+        art.insert("path".into(), Json::Str(tp.display().to_string()));
+        art.insert("sha256".into(), Json::Str(sha256_hex(&bytes)));
+
+        for (tname, tspec) in &self.traces {
+            let eval_res = trace::evaluate_trace_rule(tname, tspec, &doc)?;
+            obligations.push(format!("trace {tname}"));
+            traces_json.insert(tname.clone(), eval_res.to_json());
+        }
+
+        Ok((
+            traces_json,
+            obligations,
+            Some(("trace:input".into(), Json::Obj(art))),
+        ))
+    }
+
+    fn inspect_live_singularities(
+        &self,
+        root: &Path,
+        artifacts: Option<&Path>,
+    ) -> BTreeMap<String, SingularityEvalResult> {
+        let mut out = BTreeMap::new();
+        if self.singularities.is_empty() {
+            return out;
+        }
+        let Ok(canon_root) = fs::canonicalize(root) else {
+            return out;
+        };
+        let mut source_files: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        let mut source_bytes: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+        for (name, globs) in &self.sources {
+            let mut matched = BTreeSet::new();
+            for g in globs {
+                if let Ok(paths) = expand_glob(g, root, artifacts) {
+                    for p in paths {
+                        matched.insert(p);
+                    }
+                }
+            }
+            let list: Vec<PathBuf> = matched.into_iter().collect();
+            let _ = digest_file_set_cached(&list, &mut source_bytes);
+            source_files.insert(name.clone(), list);
+        }
+        let mut extracted_universes: BTreeMap<String, ExtractedUniverse> = BTreeMap::new();
+        for (uname, uspec) in &self.universes {
+            let mut merged = BTreeSet::new();
+            for sn in &uspec.sources {
+                if let Some(list) = source_files.get(sn) {
+                    for p in list {
+                        merged.insert(p.clone());
+                    }
+                }
+            }
+            let file_list: Vec<PathBuf> = merged.into_iter().collect();
+            let pat = uspec
+                .pattern
+                .as_deref()
+                .and_then(|p| Pattern::compile(p).ok());
+            if let Ok(uni) = universe::extract_universe_with_options(
+                uname,
+                uspec.kind,
+                pat.as_ref(),
+                true,
+                &file_list,
+                &source_bytes,
+                &canon_root,
+            ) {
+                extracted_universes.insert(uname.clone(), uni);
+            }
+        }
+        let mut fallback: Option<BTreeMap<String, EntityMetrics>> = None;
+        for (sname, sspec) in &self.singularities {
+            if let Some(uni) = extracted_universes.get(&sspec.universe) {
+                if uni.entities.values().any(|s| s.metrics.is_none()) && fallback.is_none() {
+                    let mut fm = BTreeMap::new();
+                    for (path, bytes) in &source_bytes {
+                        if let Ok(text) = std::str::from_utf8(bytes) {
+                            let rel = universe::normalize_rel_path(path, &canon_root);
+                            fm.insert(rel, universe::compute_file_metrics(path, text));
+                        }
+                    }
+                    fallback = Some(fm);
+                }
+                let res = singularity::inspect_singularity(sname, sspec, uni, fallback.as_ref());
+                out.insert(sname.clone(), res);
+            }
+        }
+        out
+    }
 }
+
+type TraceBatchOutput = (BTreeMap<String, Json>, Vec<String>, Option<(String, Json)>);
 
 pub struct LiveReport {
     pub obligations: Vec<String>,
@@ -1941,6 +2493,9 @@ pub struct LiveReport {
     pub completeness_results: BTreeMap<String, CompleteEvalResult>,
     pub races: BTreeMap<String, Json>,
     pub race_results: BTreeMap<String, RaceEvalResult>,
+    pub singularities: BTreeMap<String, Json>,
+    pub singularity_results: BTreeMap<String, SingularityEvalResult>,
+    pub traces: BTreeMap<String, Json>,
 }
 
 struct PendingComplete {
@@ -2103,13 +2658,13 @@ fn apply_complete_clause(p: &mut PendingComplete, raw: &str) -> Result<(), Strin
                 i += 2;
             }
             "require_variant_coverage" => {
-                let op = toks
-                    .get(i + 1)
-                    .ok_or_else(|| "expected `>= <ratio>` after `require_variant_coverage`".to_string())?;
+                let op = toks.get(i + 1).ok_or_else(|| {
+                    "expected `>= <ratio>` after `require_variant_coverage`".to_string()
+                })?;
                 let (val_raw, step) = if *op == ">=" {
-                    let v = toks
-                        .get(i + 2)
-                        .ok_or_else(|| "expected number after `require_variant_coverage >=`".to_string())?;
+                    let v = toks.get(i + 2).ok_or_else(|| {
+                        "expected number after `require_variant_coverage >=`".to_string()
+                    })?;
                     (*v, 3)
                 } else if let Some(rest) = op.strip_prefix(">=") {
                     if rest.is_empty() {
@@ -2168,9 +2723,9 @@ fn apply_complete_clause(p: &mut PendingComplete, raw: &str) -> Result<(), Strin
                 i += 2;
             }
             "min_trace_rows" => {
-                let v = toks
-                    .get(i + 1)
-                    .ok_or_else(|| "expected positive integer after `min_trace_rows`".to_string())?;
+                let v = toks.get(i + 1).ok_or_else(|| {
+                    "expected positive integer after `min_trace_rows`".to_string()
+                })?;
                 let n = v
                     .parse::<usize>()
                     .map_err(|_| format!("min_trace_rows expects positive integer, got {v:?}"))?;
@@ -2218,7 +2773,12 @@ fn finalize_complete(
     };
     if let Some(par) = parent {
         if let Some(prev) = par.completes.get(&p.name) {
-            complete::check_complete_monotonicity(&p.name, prev, &spec, &format!("extends:{}", par.name))?;
+            complete::check_complete_monotonicity(
+                &p.name,
+                prev,
+                &spec,
+                &format!("extends:{}", par.name),
+            )?;
         }
     }
     completes.insert(p.name, spec);
@@ -2396,9 +2956,9 @@ fn apply_race_clause(p: &mut PendingRace, raw: &str) -> Result<(), String> {
         let rhs = if let Ok(Scalar::Num(v, raw_num)) = expr::parse_scalar_literal(rhs_raw) {
             TimingRhs::Literal(v, raw_num)
         } else if rhs_raw.contains('.')
-            && rhs_raw
-                .split('.')
-                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            && rhs_raw.split('.').all(|seg| {
+                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
         {
             TimingRhs::JsonField(rhs_raw.to_string())
         } else {
@@ -2448,13 +3008,17 @@ fn apply_race_clause(p: &mut PendingRace, raw: &str) -> Result<(), String> {
         } else if let Some(r_raw) = tail.strip_prefix("reason ") {
             let (r, rem) = parse_single_quoted_prefix(r_raw)?;
             if !rem.is_empty() {
-                return Err(format!("unexpected trailing tokens after allow reason: {rem:?}"));
+                return Err(format!(
+                    "unexpected trailing tokens after allow reason: {rem:?}"
+                ));
             }
             r
         } else if tail.starts_with('"') {
             let (r, rem) = parse_single_quoted_prefix(tail)?;
             if !rem.is_empty() {
-                return Err(format!("unexpected trailing tokens after allow reason: {rem:?}"));
+                return Err(format!(
+                    "unexpected trailing tokens after allow reason: {rem:?}"
+                ));
             }
             r
         } else {
@@ -2488,7 +3052,174 @@ fn finalize_race(
     }
     if let Some(par) = parent {
         if let Some(prev) = par.races.get(&p.name) {
-            races::check_race_monotonicity(
+            races::check_race_monotonicity(&p.name, prev, &spec, &format!("extends:{}", par.name))?;
+        }
+    }
+    races.insert(p.name, spec);
+    Ok(())
+}
+
+struct PendingSingularity {
+    lineno: usize,
+    name: String,
+    universe: String,
+    braced: bool,
+    max_count: Option<usize>,
+    max_lines: Option<usize>,
+    max_exports: Option<usize>,
+}
+
+impl PendingSingularity {
+    fn new(
+        lineno: usize,
+        name: String,
+        universe: String,
+        braced: bool,
+        inherited: Option<SingularitySpec>,
+    ) -> Result<Self, String> {
+        if let Some(prev) = inherited {
+            if prev.universe != universe {
+                return Err(format!(
+                    "child cannot change universe of inherited singularity {name} ({:?} -> {:?})",
+                    prev.universe, universe
+                ));
+            }
+            Ok(Self {
+                lineno,
+                name,
+                universe,
+                braced,
+                max_count: Some(prev.max_count),
+                max_lines: prev.max_lines,
+                max_exports: prev.max_exports,
+            })
+        } else {
+            Ok(Self {
+                lineno,
+                name,
+                universe,
+                braced,
+                max_count: None,
+                max_lines: None,
+                max_exports: None,
+            })
+        }
+    }
+}
+
+fn split_singularity_header(rest: &str) -> Result<((String, String), String, bool, bool), String> {
+    let trimmed = rest.trim();
+    let (key, after_key) = trimmed
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| "expected `singularity <name> on <universe>`".to_string())?;
+    let key = key.trim();
+    if !is_valid_name(key) {
+        return Err(format!("invalid singularity name {key:?}"));
+    }
+    let after_on = after_key
+        .trim_start()
+        .strip_prefix("on ")
+        .ok_or_else(|| "expected `singularity <name> on <universe>`".to_string())?
+        .trim_start();
+    if let Some((uni_raw, brace_tail)) = after_on.split_once('{') {
+        let uni = uni_raw.trim();
+        if !is_valid_name(uni) {
+            return Err(format!(
+                "invalid universe name {uni:?} in singularity {key}"
+            ));
+        }
+        let tail = brace_tail.trim();
+        if let Some(before_close) = tail.strip_suffix('}') {
+            return Ok((
+                (key.to_string(), uni.to_string()),
+                before_close.trim().to_string(),
+                true,
+                true,
+            ));
+        }
+        return Ok((
+            (key.to_string(), uni.to_string()),
+            tail.to_string(),
+            true,
+            false,
+        ));
+    }
+    let (uni, tail) = match after_on.split_once(char::is_whitespace) {
+        Some((u, t)) => (u.trim(), t.trim()),
+        None => (after_on.trim(), ""),
+    };
+    if !is_valid_name(uni) {
+        return Err(format!(
+            "invalid universe name {uni:?} in singularity {key}"
+        ));
+    }
+    Ok((
+        (key.to_string(), uni.to_string()),
+        tail.to_string(),
+        false,
+        false,
+    ))
+}
+
+fn is_singularity_clause_line(s: &str) -> bool {
+    s.starts_with("max_count") || s.starts_with("max_lines") || s.starts_with("max_exports")
+}
+
+fn apply_singularity_clause(p: &mut PendingSingularity, raw: &str) -> Result<(), String> {
+    let toks: Vec<&str> = raw.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let field = toks[i];
+        if !matches!(field, "max_count" | "max_lines" | "max_exports") {
+            return Err(format!("unexpected singularity clause {field:?}"));
+        }
+        let next = toks
+            .get(i + 1)
+            .ok_or_else(|| format!("expected integer after `{field}`"))?;
+        let (val_raw, step) = if *next == "<=" {
+            let v = toks
+                .get(i + 2)
+                .ok_or_else(|| format!("expected integer after `{field} <=`"))?;
+            (*v, 3)
+        } else if let Some(rest) = next.strip_prefix("<=") {
+            if rest.is_empty() {
+                return Err(format!("expected integer after `{field} <=`"));
+            }
+            (rest, 2)
+        } else {
+            (*next, 2)
+        };
+        let n = val_raw
+            .parse::<usize>()
+            .map_err(|_| format!("{field} expects non-negative integer, got {val_raw:?}"))?;
+        match field {
+            "max_count" => p.max_count = Some(n),
+            "max_lines" => p.max_lines = Some(n),
+            "max_exports" => p.max_exports = Some(n),
+            _ => unreachable!(),
+        }
+        i += step;
+    }
+    Ok(())
+}
+
+fn finalize_singularity(
+    p: PendingSingularity,
+    parent: &Option<Box<Contract>>,
+    singularities: &mut crate::json::SmallMap<String, SingularitySpec>,
+) -> Result<(), String> {
+    let max_count = p
+        .max_count
+        .ok_or_else(|| format!("singularity {} requires `max_count <N>`", p.name))?;
+    let spec = SingularitySpec {
+        universe: p.universe,
+        max_count,
+        max_lines: p.max_lines,
+        max_exports: p.max_exports,
+    };
+    if let Some(par) = parent {
+        if let Some(prev) = par.singularities.get(&p.name) {
+            singularity::check_singularity_monotonicity(
                 &p.name,
                 prev,
                 &spec,
@@ -2496,7 +3227,157 @@ fn finalize_race(
             )?;
         }
     }
-    races.insert(p.name, spec);
+    singularities.insert(p.name, spec);
+    Ok(())
+}
+
+struct PendingTrace {
+    lineno: usize,
+    name: String,
+    braced: bool,
+    inherited: Vec<TraceAssertion>,
+    added: Vec<TraceAssertion>,
+}
+
+impl PendingTrace {
+    fn new(lineno: usize, name: String, braced: bool, inherited: Option<TraceSpec>) -> Self {
+        Self {
+            lineno,
+            name,
+            braced,
+            inherited: inherited.map(|t| t.assertions).unwrap_or_default(),
+            added: Vec::new(),
+        }
+    }
+}
+
+fn split_trace_header(rest: &str) -> Result<(String, String, bool, bool), String> {
+    let trimmed = rest.trim();
+    if let Some((name_raw, brace_tail)) = trimmed.split_once('{') {
+        let key = name_raw.trim();
+        if !is_valid_name(key) {
+            return Err(format!("invalid trace rule name {key:?}"));
+        }
+        let tail = brace_tail.trim();
+        if let Some(before_close) = tail.strip_suffix('}') {
+            return Ok((key.to_string(), before_close.trim().to_string(), true, true));
+        }
+        return Ok((key.to_string(), tail.to_string(), true, false));
+    }
+    let (key, tail) = match trimmed.split_once(char::is_whitespace) {
+        Some((k, t)) => (k.trim(), t.trim()),
+        None => (trimmed, ""),
+    };
+    if !is_valid_name(key) {
+        return Err(format!("invalid trace rule name {key:?}"));
+    }
+    Ok((key.to_string(), tail.to_string(), false, false))
+}
+
+fn is_trace_clause_line(s: &str) -> bool {
+    s.starts_with("assert ")
+}
+
+fn parse_trace_assertion(raw: &str) -> Result<TraceAssertion, String> {
+    let rest = raw
+        .trim()
+        .strip_prefix("assert ")
+        .ok_or_else(|| format!("expected `assert <agg>(<path>) <op> <number>`, got {raw:?}"))?
+        .trim();
+    let open = rest
+        .find('(')
+        .ok_or_else(|| format!("expected `<agg>(<path>)` in trace assertion {raw:?}"))?;
+    let agg_raw = rest[..open].trim();
+    let agg = TraceAgg::parse(agg_raw).ok_or_else(|| {
+        format!("unknown trace aggregate {agg_raw:?} (expected max, min, count, or p95)")
+    })?;
+    let after_open = &rest[open + 1..];
+    let close = after_open
+        .find(')')
+        .ok_or_else(|| format!("missing ')' in trace assertion {raw:?}"))?;
+    let path = after_open[..close].trim();
+    if path.is_empty()
+        || !path.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    {
+        return Err(format!("invalid trace JSON path {path:?}"));
+    }
+    let rhs = after_open[close + 1..].trim();
+    let (op, num_raw) = if let Some(r) = rhs.strip_prefix("<=") {
+        (CmpOp::Le, r.trim())
+    } else if let Some(r) = rhs.strip_prefix(">=") {
+        (CmpOp::Ge, r.trim())
+    } else if let Some(r) = rhs.strip_prefix("==") {
+        (CmpOp::Eq, r.trim())
+    } else if let Some(r) = rhs.strip_prefix("!=") {
+        (CmpOp::Ne, r.trim())
+    } else if let Some(r) = rhs.strip_prefix('<') {
+        (CmpOp::Lt, r.trim())
+    } else if let Some(r) = rhs.strip_prefix('>') {
+        (CmpOp::Gt, r.trim())
+    } else {
+        return Err(format!(
+            "expected comparison operator (<=, <, >=, >, ==, !=) in trace assertion {raw:?}"
+        ));
+    };
+    let scalar = expr::parse_scalar_literal(num_raw)?;
+    match scalar {
+        Scalar::Num(bound, bound_raw) => Ok(TraceAssertion {
+            agg,
+            path: path.to_string(),
+            op,
+            bound,
+            bound_raw,
+        }),
+        _ => Err(format!(
+            "trace assertion bound must be numeric, got {num_raw:?}"
+        )),
+    }
+}
+
+fn apply_trace_clause(p: &mut PendingTrace, raw: &str) -> Result<(), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(());
+    }
+    let assertion = parse_trace_assertion(s)?;
+    p.added.push(assertion);
+    Ok(())
+}
+
+fn finalize_trace(
+    p: PendingTrace,
+    parent: &Option<Box<Contract>>,
+    traces: &mut crate::json::SmallMap<String, TraceSpec>,
+) -> Result<(), String> {
+    let overridden_keys: BTreeSet<(TraceAgg, String)> =
+        p.added.iter().map(|a| (a.agg, a.path.clone())).collect();
+    let mut merged = Vec::new();
+    for inh in p.inherited {
+        if !overridden_keys.contains(&(inh.agg, inh.path.clone())) {
+            merged.push(inh);
+        }
+    }
+    merged.extend(p.added);
+    if merged.is_empty() {
+        return Err(format!("trace {} requires at least one `assert`", p.name));
+    }
+    let spec = TraceSpec { assertions: merged };
+    if let Some(par) = parent {
+        if let Some(prev) = par.traces.get(&p.name) {
+            trace::check_trace_monotonicity(
+                &p.name,
+                prev,
+                &spec,
+                &format!("extends:{}", par.name),
+            )?;
+        }
+    }
+    traces.insert(p.name, spec);
     Ok(())
 }
 
@@ -2650,8 +3531,14 @@ pub(crate) fn run_z3(script: &str) -> Result<Vec<String>, String> {
         .map_err(|e| format!("failed to launch z3: {e}"))?;
 
     // Drain stdout/stderr concurrently so large models cannot deadlock pipes
-    let mut stdout_pipe = child.stdout.take().ok_or_else(|| "missing z3 stdout".to_string())?;
-    let mut stderr_pipe = child.stderr.take().ok_or_else(|| "missing z3 stderr".to_string())?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing z3 stdout".to_string())?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "missing z3 stderr".to_string())?;
     let out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout_pipe.read_to_end(&mut buf);
@@ -2721,7 +3608,11 @@ fn synthetic_violation(mode: ForbidMode, pat: &str) -> String {
     }
 }
 
-fn forbid_matches_tokens(mode: ForbidMode, pat: &str, toks: &[lexer::LexToken<'_>]) -> Option<usize> {
+fn forbid_matches_tokens(
+    mode: ForbidMode,
+    pat: &str,
+    toks: &[lexer::LexToken<'_>],
+) -> Option<usize> {
     for t in toks {
         let hit = match (mode, t.kind) {
             (ForbidMode::CodeSymbol, LexKind::Ident) => t.text == pat,
@@ -2736,12 +3627,20 @@ fn forbid_matches_tokens(mode: ForbidMode, pat: &str, toks: &[lexer::LexToken<'_
     None
 }
 
-fn forbid_matches_lexed(mode: ForbidMode, pat: &str, text: &str, style: LangStyle) -> Option<usize> {
+fn forbid_matches_lexed(
+    mode: ForbidMode,
+    pat: &str,
+    text: &str,
+    style: LangStyle,
+) -> Option<usize> {
     let toks = lexer::lex_source(text, style);
     forbid_matches_tokens(mode, pat, &toks)
 }
 
-fn compute_image_probe(var: &str, images: &BTreeMap<String, RgbImage>) -> Result<Option<f64>, String> {
+fn compute_image_probe(
+    var: &str,
+    images: &BTreeMap<String, RgbImage>,
+) -> Result<Option<f64>, String> {
     let Some(open) = var.find('(') else {
         return Ok(None);
     };
@@ -2773,7 +3672,9 @@ fn is_ident_byte(b: u8) -> bool {
 fn forbid_matches_line(mode: ForbidMode, pat: &str, line: &str) -> bool {
     match mode {
         ForbidMode::Text => line.contains(pat),
-        ForbidMode::IText => line.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()),
+        ForbidMode::IText => line
+            .to_ascii_lowercase()
+            .contains(&pat.to_ascii_lowercase()),
         ForbidMode::Symbol => {
             let lb = line.as_bytes();
             let pb = pat.as_bytes();
@@ -2825,17 +3726,25 @@ fn resolve_base_and_rel(
     };
     let rel_path = Path::new(&rel);
     if rel_path.is_absolute() {
-        return Err(format!("absolute paths are forbidden in contracts: {raw:?}"));
+        return Err(format!(
+            "absolute paths are forbidden in contracts: {raw:?}"
+        ));
     }
     for comp in rel_path.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err(format!("parent traversal '..' is forbidden in contracts: {raw:?}"));
+            return Err(format!(
+                "parent traversal '..' is forbidden in contracts: {raw:?}"
+            ));
         }
     }
     Ok((base, rel))
 }
 
-fn resolve_single_file(raw: &str, root: &Path, artifacts: Option<&Path>) -> Result<PathBuf, String> {
+fn resolve_single_file(
+    raw: &str,
+    root: &Path,
+    artifacts: Option<&Path>,
+) -> Result<PathBuf, String> {
     let (base, rel) = resolve_base_and_rel(raw, root, artifacts)?;
     let joined = base.join(&rel);
     let canon = fs::canonicalize(&joined)
@@ -2981,7 +3890,10 @@ fn digest_file_set(paths: &[PathBuf]) -> Result<String, String> {
     let mut parts = Vec::with_capacity(paths.len());
     for p in paths {
         let bytes = fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-        let name = p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
         parts.push(format!("{name}:{}", sha256_hex(&bytes)));
     }
     Ok(sha256_hex(parts.join("\n").as_bytes()))
@@ -3043,7 +3955,10 @@ fn digest_file_set_cached(
             cache.insert(p.clone(), bytes);
         }
         let bytes = &cache[p];
-        let name = p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
         parts.push(format!("{name}:{}", sha256_hex(bytes)));
     }
     Ok(sha256_hex(parts.join("\n").as_bytes()))
@@ -3166,6 +4081,45 @@ pub fn format_brief(
         out.push('\n');
     }
 
+    if !contract.singularities.is_empty() {
+        let live_sings = match root {
+            Some(r) => contract.inspect_live_singularities(r, artifacts),
+            None => BTreeMap::new(),
+        };
+        out.push_str("SINGULARITY CEILINGS (anti-sprawl & anti-stuffing):\n");
+        for (k, s) in &contract.singularities {
+            let mut caps = Vec::new();
+            if let Some(ml) = s.max_lines {
+                caps.push(format!("max_lines {ml}"));
+            }
+            if let Some(me) = s.max_exports {
+                caps.push(format!("max_exports {me}"));
+            }
+            let cap_str = if caps.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", caps.join(", "))
+            };
+            if let Some(live) = live_sings.get(k) {
+                let status = if live.offenders.is_empty() {
+                    "OK"
+                } else {
+                    "OVER"
+                };
+                out.push_str(&format!(
+                    "  - {k} on {}: live {}/{} [{status}]{cap_str}\n",
+                    s.universe, live.count, s.max_count
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  - {k} on {}: max_count {}{cap_str}\n",
+                    s.universe, s.max_count
+                ));
+            }
+        }
+        out.push('\n');
+    }
+
     if !contract.forbids.is_empty() {
         out.push_str("FORBIDDEN SHORTCUTS (must NOT appear in sources):\n");
         for (k, f) in &contract.forbids {
@@ -3240,6 +4194,19 @@ pub fn format_brief(
                 reqs.push(format!("{} allow(s)", r.allows.len()));
             }
             out.push_str(&format!("  - {k} ({})\n", reqs.join("; ")));
+        }
+        out.push('\n');
+    }
+
+    if !contract.traces.is_empty() {
+        out.push_str("RUNTIME TRACE INVARIANTS (verify with --trace <json>):\n");
+        for (k, t) in &contract.traces {
+            let exprs: Vec<String> = t
+                .assertions
+                .iter()
+                .map(TraceAssertion::format_expr)
+                .collect();
+            out.push_str(&format!("  - {k}: {}\n", exprs.join("; ")));
         }
         out.push('\n');
     }
@@ -3324,10 +4291,25 @@ pub fn verify(
     against: Option<&Path>,
     need_digests: bool,
 ) -> Result<Json, String> {
+    verify_detailed(
+        path,
+        VerifyOptions {
+            root,
+            artifacts,
+            against,
+            trace: None,
+            strict_trace: false,
+            need_digests,
+        },
+    )
+    .map_err(|e| e.message)
+}
+
+pub fn verify_detailed(path: &Path, opts: VerifyOptions<'_>) -> Result<Json, VerifyError> {
     let raw_bytes =
         fs::read(path).map_err(|e| format!("cannot read contract {}: {e}", path.display()))?;
     let contract = Contract::load(path)?;
-    let baseline = match against {
+    let baseline = match opts.against {
         Some(p) => Some(Contract::load(p)?),
         None => None,
     };
@@ -3346,7 +4328,7 @@ pub fn verify(
         })
         .collect();
     out.insert("chain".into(), Json::Arr(chain));
-    if need_digests {
+    if opts.need_digests {
         let exe_bytes = std::env::current_exe()
             .and_then(fs::read)
             .unwrap_or_default();
@@ -3356,7 +4338,7 @@ pub fn verify(
     out.insert("law".into(), Json::Str(contract.name.clone()));
     out.insert("solver".into(), Json::Str(solver_ver));
     out.insert("source".into(), Json::Str(sha256_hex(&raw_bytes)));
-    out.insert("version".into(), Json::Num(2.0));
+    out.insert("version".into(), Json::Num(2.3));
 
     if let Some(b) = &baseline {
         let mut am = BTreeMap::new();
@@ -3365,8 +4347,14 @@ pub fn verify(
         out.insert("against".into(), Json::Obj(am));
     }
 
-    if let Some(r) = root {
-        let live = contract.evaluate_workspace_with_baseline(r, artifacts, baseline.as_ref())?;
+    if let Some(r) = opts.root {
+        let live = contract.evaluate_workspace_detailed(
+            r,
+            opts.artifacts,
+            baseline.as_ref(),
+            opts.trace,
+            opts.strict_trace,
+        )?;
         obligations.extend(live.obligations);
         out.insert("artifacts".into(), Json::Obj(live.artifacts));
         out.insert("measurements".into(), Json::Obj(live.measurements));
@@ -3377,7 +4365,34 @@ pub fn verify(
         if !live.races.is_empty() {
             out.insert("races".into(), Json::Obj(live.races));
         }
+        if !live.singularities.is_empty() {
+            out.insert("singularities".into(), Json::Obj(live.singularities));
+        }
+        if !live.traces.is_empty() {
+            out.insert("traces".into(), Json::Obj(live.traces));
+        }
         out.insert("implementation".into(), Json::Str("verified".into()));
+    } else if !contract.traces.is_empty() {
+        let (traces_json, trace_obs, trace_art) =
+            contract.evaluate_traces(opts.trace, opts.strict_trace)?;
+        obligations.extend(trace_obs);
+        if let Some((k, v)) = trace_art {
+            let mut arts = BTreeMap::new();
+            arts.insert(k, v);
+            out.insert("artifacts".into(), Json::Obj(arts));
+        }
+        out.insert("traces".into(), Json::Obj(traces_json));
+        out.insert(
+            "implementation".into(),
+            Json::Str(
+                if opts.trace.is_some() {
+                    "verified"
+                } else {
+                    "unmeasured"
+                }
+                .into(),
+            ),
+        );
     } else {
         out.insert("implementation".into(), Json::Str("unmeasured".into()));
     }

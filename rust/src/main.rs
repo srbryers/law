@@ -10,11 +10,14 @@ mod init;
 mod json;
 mod lexer;
 mod paths;
+mod pattern;
 mod png;
 mod policy;
 mod races;
 mod ratchet;
 mod sha256;
+mod singularity;
+mod trace;
 mod universe;
 mod v1;
 
@@ -68,7 +71,7 @@ fn is_scan_abi(source: &str) -> bool {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  law <file.law> [--root <dir>] [--artifacts <dir>] [--against <base.law>] [--trace <json>] [--binary <bin>] [--json]\n  law brief <contract.law> [--root <dir>] [--artifacts <dir>]\n  law init [dir] [--name <ContractName>] [--hooks] [--force]\n  law ratchet <base.law> --out <next.law> [--name <NextName>] [--root <dir>] [--artifacts <dir>] [--force]"
+    "Usage:\n  law <file.law> [--root <dir>] [--artifacts <dir>] [--against <base.law>] [--trace <json>] [--strict-trace] [--binary <bin>] [--json]\n  law brief <contract.law> [--root <dir>] [--artifacts <dir>]\n  law init [dir] [--name <ContractName>] [--hooks] [--force]\n  law ratchet <base.law> --out <next.law> [--name <NextName>] [--root <dir>] [--artifacts <dir>] [--force]"
 }
 
 fn run_init(args: &[String]) -> ! {
@@ -124,7 +127,10 @@ fn run_init(args: &[String]) -> ! {
                 }
             }
             for p in &res.skipped_files {
-                println!("  skipped {} (exists; pass --force to overwrite)", p.display());
+                println!(
+                    "  skipped {} (exists; pass --force to overwrite)",
+                    p.display()
+                );
             }
             println!(
                 "Next: law {} --root {}",
@@ -259,13 +265,18 @@ fn main() {
     }
 
     let brief_mode = raw_args.first().map(String::as_str) == Some("brief");
-    let parse_args: &[String] = if brief_mode { &raw_args[1..] } else { &raw_args[..] };
+    let parse_args: &[String] = if brief_mode {
+        &raw_args[1..]
+    } else {
+        &raw_args[..]
+    };
 
     let mut law_path: Option<PathBuf> = None;
     let mut root: Option<PathBuf> = None;
     let mut artifacts: Option<PathBuf> = None;
     let mut against: Option<PathBuf> = None;
     let mut trace: Option<PathBuf> = None;
+    let mut strict_trace = false;
     let mut binary: Option<PathBuf> = None;
     let mut as_json = false;
 
@@ -287,6 +298,9 @@ fn main() {
             "--trace" => {
                 i += 1;
                 trace = parse_args.get(i).map(PathBuf::from);
+            }
+            "--strict-trace" => {
+                strict_trace = true;
             }
             "--binary" => {
                 i += 1;
@@ -338,16 +352,22 @@ fn main() {
 
     // 1. Native Rust Law v2 (`abi contract`)
     if is_contract_abi(&source) {
-        if trace.is_some() || binary.is_some() {
-            eprintln!("Law failed: abi contract uses --root/--artifacts/--against, not --trace/--binary");
+        if binary.is_some() {
+            eprintln!(
+                "Law failed: abi contract uses --root/--artifacts/--against/--trace, not --binary"
+            );
             process::exit(1);
         }
-        match contract::verify(
+        match contract::verify_detailed(
             Path::new(&path),
-            root.as_deref(),
-            artifacts.as_deref(),
-            against.as_deref(),
-            as_json,
+            contract::VerifyOptions {
+                root: root.as_deref(),
+                artifacts: artifacts.as_deref(),
+                against: against.as_deref(),
+                trace: trace.as_deref(),
+                strict_trace,
+                need_digests: as_json,
+            },
         ) {
             Ok(result) => {
                 if as_json {
@@ -427,13 +447,47 @@ fn main() {
                             extra.push_str(&format!(" · races {}", rparts.join(", ")));
                         }
                     }
+                    if let Some(sings_obj) = obj.get("singularities").and_then(Json::as_obj) {
+                        if !sings_obj.is_empty() {
+                            let mut sparts = Vec::new();
+                            for (k, v) in sings_obj {
+                                if let Some(vo) = v.as_obj() {
+                                    let cnt = match vo.get("count") {
+                                        Some(Json::Num(n)) => *n as usize,
+                                        _ => 0,
+                                    };
+                                    let cap = match vo.get("max_count") {
+                                        Some(Json::Num(n)) => *n as usize,
+                                        _ => 0,
+                                    };
+                                    sparts.push(format!("{k}:{cnt}/{cap}"));
+                                }
+                            }
+                            extra.push_str(&format!(" · singularities {}", sparts.join(", ")));
+                        }
+                    }
+                    if let Some(traces_obj) = obj.get("traces").and_then(Json::as_obj) {
+                        if !traces_obj.is_empty() {
+                            let mut tparts = Vec::new();
+                            for (k, v) in traces_obj {
+                                if let Some(vo) = v.as_obj() {
+                                    let st = vo.get("status").and_then(Json::as_str).unwrap_or("?");
+                                    tparts.push(format!("{k}:{st}"));
+                                }
+                            }
+                            extra.push_str(&format!(" · traces {}", tparts.join(", ")));
+                        }
+                    }
                     println!(
                         "{name} (v2 native) · {n_obs} obligations passed · implementation {impl_state}{extra}"
                     );
                 }
             }
             Err(e) => {
-                eprintln!("Law failed: {e}");
+                if as_json {
+                    println!("{}", e.to_json().to_json_string());
+                }
+                eprintln!("Law failed: {}", e.message);
                 process::exit(1);
             }
         }
@@ -446,7 +500,8 @@ fn main() {
     }
 
     // 2. Native Rust machine-code proofs (100% standalone, zero Python!)
-    let machine_fn: Option<fn(&Path, &Path, &Path) -> Result<Json, String>> = if is_fp_abi(&source) {
+    let machine_fn: Option<fn(&Path, &Path, &Path) -> Result<Json, String>> = if is_fp_abi(&source)
+    {
         Some(fp::verify)
     } else if is_schedule_abi(&source) {
         Some(grid::verify)

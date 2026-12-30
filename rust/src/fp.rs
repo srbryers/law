@@ -223,7 +223,9 @@ fn lex_fp(s: &str) -> Result<Vec<FTok>, String> {
                 if !raw.contains('.') && !raw.contains('e') && !raw.contains('E') {
                     return Err("binary64 literals must be decimal floats".into());
                 }
-                let v: f64 = raw.parse().map_err(|_| "invalid float literal".to_string())?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|_| "invalid float literal".to_string())?;
                 if !v.is_finite() {
                     return Err("nonfinite literal".into());
                 }
@@ -460,7 +462,10 @@ fn eval_fp_concrete(e: &FpExpr, env: &BTreeMap<String, f64>) -> Result<FpEval, S
     }
 }
 
-fn eval_fp_smt(e: &FpExpr, env: &BTreeMap<String, String>) -> Result<(&'static str, String), String> {
+fn eval_fp_smt(
+    e: &FpExpr,
+    env: &BTreeMap<String, String>,
+) -> Result<(&'static str, String), String> {
     let child_f64 = |c: &FpExpr| -> Result<String, String> {
         let (t, s) = eval_fp_smt(c, env)?;
         if t != "f64" {
@@ -611,8 +616,12 @@ impl FpContract {
             let l = lines[idx].clone();
             idx += 1;
             let rest = l.strip_prefix("output ").unwrap();
-            let (lhs, rhs) = rest.split_once(" = ").ok_or_else(|| "bad output".to_string())?;
-            let (k_raw, ty_raw) = lhs.split_once(':').ok_or_else(|| "bad output".to_string())?;
+            let (lhs, rhs) = rest
+                .split_once(" = ")
+                .ok_or_else(|| "bad output".to_string())?;
+            let (k_raw, ty_raw) = lhs
+                .split_once(':')
+                .ok_or_else(|| "bad output".to_string())?;
             let k = k_raw.trim().to_string();
             let ty = ty_raw.trim();
             if !is_ident(&k) || inputs.contains(&k) || out_names.contains(&k) || rhs.len() >= 1024 {
@@ -704,23 +713,32 @@ impl FpContract {
     }
 
     pub fn replay(&mut self, doc: &Json) -> Result<usize, String> {
-        let rows = doc.as_arr().ok_or_else(|| "invalid floating replay".to_string())?;
+        let rows = doc
+            .as_arr()
+            .ok_or_else(|| "invalid floating replay".to_string())?;
         if rows.is_empty() || rows.len() > 10_000 {
             return Err("invalid floating replay".into());
         }
 
         let decode_hex = |arr: &Json, n: usize| -> Result<Vec<u64>, String> {
-            let items = arr.as_arr().ok_or_else(|| "expected binary64 hex words".to_string())?;
+            let items = arr
+                .as_arr()
+                .ok_or_else(|| "expected binary64 hex words".to_string())?;
             if items.len() != n {
                 return Err("expected binary64 hex words".into());
             }
             let mut out = Vec::with_capacity(n);
             for x in items {
-                let s = x.as_str().ok_or_else(|| "expected binary64 hex words".to_string())?;
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| "expected binary64 hex words".to_string())?;
                 if s.len() != 16 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                     return Err("expected binary64 hex words".into());
                 }
-                out.push(u64::from_str_radix(s, 16).map_err(|_| "expected binary64 hex words".to_string())?);
+                out.push(
+                    u64::from_str_radix(s, 16)
+                        .map_err(|_| "expected binary64 hex words".to_string())?,
+                );
             }
             Ok(out)
         };
@@ -730,7 +748,9 @@ impl FpContract {
         let mut col_sets: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); self.inputs.len()];
 
         for (i, row) in rows.iter().enumerate() {
-            let obj = row.as_obj().ok_or_else(|| "invalid floating row".to_string())?;
+            let obj = row
+                .as_obj()
+                .ok_or_else(|| "invalid floating row".to_string())?;
             if obj.len() != 2 || !obj.contains_key("inputs") || !obj.contains_key("outputs") {
                 return Err("invalid floating row".into());
             }
@@ -758,7 +778,9 @@ impl FpContract {
         }
 
         if unique_cases.len() < SPECIAL.len()
-            || col_sets.iter().any(|col| SPECIAL.iter().any(|s| !col.contains(s)))
+            || col_sets
+                .iter()
+                .any(|col| SPECIAL.iter().any(|s| !col.contains(s)))
         {
             return Err("missing IEEE cases".into());
         }
@@ -783,7 +805,11 @@ pub(crate) fn logical_constant(w: u32) -> Result<u64, String> {
         return Err("reserved all-ones bitmask".into());
     }
     let r = (w >> 16) & (width - 1);
-    let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
     let base = (1u64 << count) - 1;
     let rot = if r == 0 {
         base
@@ -844,27 +870,32 @@ pub(crate) fn translate_fp(
         return Err("missing final return".into());
     }
 
-    let get_fp = |regs: &crate::json::Regs<Vec<String>>, r: u32, lane: usize| -> Result<String, String> {
-        regs.get(&r)
-            .and_then(|v| v.get(lane))
-            .cloned()
-            .ok_or_else(|| "undefined floating register or lane".to_string())
-    };
-    let put_fp = |regs: &mut crate::json::Regs<Vec<String>>, r: u32, vals: Vec<String>| -> Result<(), String> {
+    let get_fp =
+        |regs: &crate::json::Regs<Vec<String>>, r: u32, lane: usize| -> Result<String, String> {
+            regs.get(&r)
+                .and_then(|v| v.get(lane))
+                .cloned()
+                .ok_or_else(|| "undefined floating register or lane".to_string())
+        };
+    let put_fp = |regs: &mut crate::json::Regs<Vec<String>>,
+                  r: u32,
+                  vals: Vec<String>|
+     -> Result<(), String> {
         if r >= 8 && r < 16 {
             return Err("clobbering preserved register".into());
         }
         regs.insert(r, vals);
         Ok(())
     };
-    let scratch = |ints: &mut crate::json::Regs<IntSlot>, r: u32, v: IntSlot| -> Result<(), String> {
-        let min_r = if buf { 2 } else { 0 };
-        if r < min_r || r > 17 {
-            return Err("reserved register or pointer overwrite".into());
-        }
-        ints.insert(r, v);
-        Ok(())
-    };
+    let scratch =
+        |ints: &mut crate::json::Regs<IntSlot>, r: u32, v: IntSlot| -> Result<(), String> {
+            let min_r = if buf { 2 } else { 0 };
+            if r < min_r || r > 17 {
+                return Err("reserved register or pointer overwrite".into());
+            }
+            ints.insert(r, v);
+            Ok(())
+        };
     let read_x = |ints: &crate::json::Regs<IntSlot>, r: u32| -> Result<u64, String> {
         if r == 31 {
             return Ok(0);
@@ -935,7 +966,9 @@ pub(crate) fn translate_fp(
             let mut vals = Vec::with_capacity(n);
             for k in 0..n {
                 let off = a + k * 8;
-                let bytes = image.get(off..off + 8).ok_or_else(|| "outside read-only constants".to_string())?;
+                let bytes = image
+                    .get(off..off + 8)
+                    .ok_or_else(|| "outside read-only constants".to_string())?;
                 let v = u64::from_le_bytes([
                     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                 ]);
@@ -971,7 +1004,8 @@ pub(crate) fn translate_fp(
                     .and_then(|s| s.strip_suffix(')'))
                     .ok_or_else(|| "unsupported numeric clamp".to_string())?;
                 let v = f64::from_bits(
-                    u64::from_str_radix(hex, 16).map_err(|_| "unsupported numeric clamp".to_string())?,
+                    u64::from_str_radix(hex, 16)
+                        .map_err(|_| "unsupported numeric clamp".to_string())?,
                 );
                 if !v.is_finite() || v == 0.0 {
                     return Err("ambiguous clamp".into());
@@ -1038,7 +1072,10 @@ pub(crate) fn translate_fp(
                 let b = get_fp(&regs, other, 0)?;
                 do_store(rn, slot, vec![a, b])?;
             }
-        } else if matches!(w & 0xFFC0_0000, 0xFD40_0000 | 0xFD00_0000 | 0x3DC0_0000 | 0x3D80_0000) {
+        } else if matches!(
+            w & 0xFFC0_0000,
+            0xFD40_0000 | 0xFD00_0000 | 0x3DC0_0000 | 0x3D80_0000
+        ) {
             let lanes = if (w >> 30) == 0 { 2usize } else { 1usize };
             let slot = (((w >> 10) & 4095) as usize * lanes) as isize;
             if (w & (1 << 22)) != 0 {
@@ -1070,7 +1107,11 @@ pub(crate) fn translate_fp(
             put_fp(&mut regs, rd, vec![v0, v1])?;
         } else if (w & 0xFFE0_FC1F) == 0x1E60_2000 || (w & 0xFFFF_FC1F) == 0x1E60_2008 {
             let a = get_fp(&regs, rn, 0)?;
-            let b = if rd == 8 { ZERO.to_string() } else { get_fp(&regs, rm, 0)? };
+            let b = if rd == 8 {
+                ZERO.to_string()
+            } else {
+                get_fp(&regs, rm, 0)?
+            };
             flags = Some(compare_flags(&a, &b));
             compared = Some((a, b));
         } else if (w & 0x7FE0_0800) == 0x1A80_0000 && (w >> 31) == 0 {
@@ -1078,7 +1119,9 @@ pub(crate) fn translate_fp(
             let mut test = condition(cc, flags.as_ref())?;
             if cc == 12 || cc == 13 {
                 check_greater_lemma()?;
-                let (ca, cb) = compared.as_ref().ok_or_else(|| "missing comparison".to_string())?;
+                let (ca, cb) = compared
+                    .as_ref()
+                    .ok_or_else(|| "missing comparison".to_string())?;
                 let gt = crate::json::s2("fp.gt", &ca, &cb);
                 test = if cc == 12 { gt } else { neg(&gt) };
             }
@@ -1095,7 +1138,10 @@ pub(crate) fn translate_fp(
             scratch(&mut integers, rd, IntSlot::Pred(dname))?;
             flips.push((i, 1 << 12));
         } else {
-            return Err(format!("unsupported floating instruction {w:08x} at +{}", 4 * i));
+            return Err(format!(
+                "unsupported floating instruction {w:08x} at +{}",
+                4 * i
+            ));
         }
     }
 
@@ -1103,7 +1149,9 @@ pub(crate) fn translate_fp(
         if reads.len() != args.len() || out_slots.len() != law.outputs.len() {
             return Err("incomplete buffer footprint".into());
         }
-        (0..law.outputs.len()).map(|i| out_slots[&i].clone()).collect()
+        (0..law.outputs.len())
+            .map(|i| out_slots[&i].clone())
+            .collect()
     } else if law.abi == "predicate" {
         vec![read_w(&integers, 0)?]
     } else {
@@ -1120,7 +1168,11 @@ pub(crate) fn translate_fp(
     })
 }
 
-pub(crate) fn query_fp(law: &FpContract, tr: &FpTranslation, cases: Option<&[Vec<u64>]>) -> Result<(Vec<String>, String), String> {
+pub(crate) fn query_fp(
+    law: &FpContract,
+    tr: &FpTranslation,
+    cases: Option<&[Vec<u64>]>,
+) -> Result<(Vec<String>, String), String> {
     let expected: Vec<String> = if law.abi == "predicate" {
         vec![choose(&law.expected[0], &bv(1, 32), &bv(0, 32))]
     } else {
@@ -1135,7 +1187,8 @@ pub(crate) fn query_fp(law: &FpContract, tr: &FpTranslation, cases: Option<&[Vec
     let inputs: Vec<String> = (0..law.inputs.len()).map(|i| format!("a{i}")).collect();
     let body = format!("(or {})", terms.join(" "));
 
-    let mut q = String::from("(set-logic QF_FPBV)\n(set-option :timeout 12000)\n(get-info :version)\n");
+    let mut q =
+        String::from("(set-logic QF_FPBV)\n(set-option :timeout 12000)\n(get-info :version)\n");
     let want_count = match cases {
         None => {
             for x in &inputs {
@@ -1167,7 +1220,11 @@ pub(crate) fn query_fp(law: &FpContract, tr: &FpTranslation, cases: Option<&[Vec
         return Err("query too large".into());
     }
     let lines = run_z3(&q)?;
-    let ver = parse_z3_info_version(lines.first().ok_or_else(|| "inconclusive binary64 proof".to_string())?);
+    let ver = parse_z3_info_version(
+        lines
+            .first()
+            .ok_or_else(|| "inconclusive binary64 proof".to_string())?,
+    );
     let results: Vec<String> = lines[1..].iter().map(|s| s.trim().to_string()).collect();
     if results.len() != want_count || results.iter().any(|r| r != "sat" && r != "unsat") {
         return Err(format!("inconclusive binary64 proof {:?}", results));
@@ -1176,16 +1233,21 @@ pub(crate) fn query_fp(law: &FpContract, tr: &FpTranslation, cases: Option<&[Vec
 }
 
 pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result<Json, String> {
-    let raw_spec = fs::read(spec_path).map_err(|e| format!("cannot read {}: {e}", spec_path.display()))?;
-    let source = std::str::from_utf8(&raw_spec).map_err(|_| "invalid UTF-8 in law file".to_string())?;
+    let raw_spec =
+        fs::read(spec_path).map_err(|e| format!("cannot read {}: {e}", spec_path.display()))?;
+    let source =
+        std::str::from_utf8(&raw_spec).map_err(|_| "invalid UTF-8 in law file".to_string())?;
     let mut law = FpContract::parse(source)?;
 
-    let raw_trace = fs::read(trace_path).map_err(|e| format!("cannot read trace {}: {e}", trace_path.display()))?;
-    let trace_str = std::str::from_utf8(&raw_trace).map_err(|_| "invalid UTF-8 in trace".to_string())?;
+    let raw_trace = fs::read(trace_path)
+        .map_err(|e| format!("cannot read trace {}: {e}", trace_path.display()))?;
+    let trace_str =
+        std::str::from_utf8(&raw_trace).map_err(|_| "invalid UTF-8 in trace".to_string())?;
     let trace_doc = json::parse_strict(trace_str)?;
     let rows = law.replay(&trace_doc)?;
 
-    let image = fs::read(binary_path).map_err(|e| format!("cannot read binary {}: {e}", binary_path.display()))?;
+    let image = fs::read(binary_path)
+        .map_err(|e| format!("cannot read binary {}: {e}", binary_path.display()))?;
     let (offset, body, constants) = extract_function(&image, &law.machine, true, 256)?;
     let words = instructions(&body)?;
     let original = translate_fp(&words, &law, &image, offset, &constants)?;
@@ -1221,7 +1283,9 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
         memory_control = found_ctrl.ok_or_else(|| "unchecked buffer permissions".to_string())?;
     }
 
-    let exe_bytes = std::env::current_exe().and_then(fs::read).unwrap_or_default();
+    let exe_bytes = std::env::current_exe()
+        .and_then(fs::read)
+        .unwrap_or_default();
     let exe_hash = sha256_hex(&exe_bytes);
 
     let mut machine_obj = None;
@@ -1257,14 +1321,20 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
             m.insert("floating".into(), Json::Str(exe_hash.clone()));
             m.insert(
                 "fp_mode".into(),
-                Json::Str("binary64, nearest-even, gradual underflow, no traps, NaN payloads ignored".into()),
+                Json::Str(
+                    "binary64, nearest-even, gradual underflow, no traps, NaN payloads ignored"
+                        .into(),
+                ),
             );
             m.insert("image".into(), Json::Str(sha256_hex(&image)));
             m.insert("instructions".into(), Json::Num(words.len() as f64));
             m.insert("memory_control".into(), memory_control.clone());
             m.insert("mutation".into(), Json::Obj(mut_map));
             m.insert("offset".into(), Json::Num(offset as f64));
-            m.insert("padding".into(), Json::Num((body.len() - 4 * words.len()) as f64));
+            m.insert(
+                "padding".into(),
+                Json::Num((body.len() - 4 * words.len()) as f64),
+            );
             m.insert("paths".into(), Json::Num(1.0));
             m.insert("read_bytes".into(), Json::Num(original.read_bytes as f64));
             m.insert("symbol".into(), Json::Str(law.machine.clone()));
@@ -1274,7 +1344,8 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
             break;
         }
     }
-    let machine = machine_obj.ok_or_else(|| "no broken floating instruction demonstrated".to_string())?;
+    let machine =
+        machine_obj.ok_or_else(|| "no broken floating instruction demonstrated".to_string())?;
 
     let obligations = vec![
         Json::Str(format!("prove {}", law.check)),

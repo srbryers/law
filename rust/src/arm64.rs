@@ -20,22 +20,31 @@ pub struct ConstRange {
 }
 
 fn read_u32(img: &[u8], off: usize) -> Result<u32, String> {
-    let b = img.get(off..off + 4).ok_or_else(|| "truncated Mach-O".to_string())?;
+    let b = img
+        .get(off..off + 4)
+        .ok_or_else(|| "truncated Mach-O".to_string())?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn read_u64(img: &[u8], off: usize) -> Result<u64, String> {
-    let b = img.get(off..off + 8).ok_or_else(|| "truncated Mach-O".to_string())?;
-    Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    let b = img
+        .get(off..off + 8)
+        .ok_or_else(|| "truncated Mach-O".to_string())?;
+    Ok(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
 }
 
 fn read_u16(img: &[u8], off: usize) -> Result<u16, String> {
-    let b = img.get(off..off + 2).ok_or_else(|| "truncated Mach-O".to_string())?;
+    let b = img
+        .get(off..off + 2)
+        .ok_or_else(|| "truncated Mach-O".to_string())?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn read_bytes16(img: &[u8], off: usize) -> Result<&[u8], String> {
-    img.get(off..off + 16).ok_or_else(|| "truncated Mach-O".to_string())
+    img.get(off..off + 16)
+        .ok_or_else(|| "truncated Mach-O".to_string())
 }
 
 fn trim_nul(b: &[u8]) -> &[u8] {
@@ -184,7 +193,8 @@ pub fn extract_function_opts(
         pos += n;
     }
 
-    let (text_sect, vm, addr, length) = text.ok_or_else(|| "missing macOS link metadata".to_string())?;
+    let (text_sect, vm, addr, length) =
+        text.ok_or_else(|| "missing macOS link metadata".to_string())?;
     let (sym_off, sym_count, str_off, str_len) =
         symbols.ok_or_else(|| "missing macOS link metadata".to_string())?;
     let (starts_off, starts_len) =
@@ -205,8 +215,12 @@ pub fn extract_function_opts(
     for idx in 0..sym_count {
         let base = sym_off + 16 * idx;
         let ix = read_u32(image, base)? as usize;
-        let ty = *image.get(base + 4).ok_or_else(|| "truncated Mach-O".to_string())?;
-        let sect = *image.get(base + 5).ok_or_else(|| "truncated Mach-O".to_string())? as u32;
+        let ty = *image
+            .get(base + 4)
+            .ok_or_else(|| "truncated Mach-O".to_string())?;
+        let sect = *image
+            .get(base + 5)
+            .ok_or_else(|| "truncated Mach-O".to_string())? as u32;
         let _desc = read_u16(image, base + 6)?;
         let value = read_u64(image, base + 8)?;
         if ix + label.len() <= str_len
@@ -369,7 +383,10 @@ pub fn condition(cc: u32, flags: Option<&Flags>) -> Result<String, String> {
     Ok(if (cc & 1) != 0 { neg(&base) } else { base })
 }
 
-pub fn translate_int(words: &[u32], inputs: &[String]) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+pub fn translate_int(
+    words: &[u32],
+    inputs: &[String],
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     let mut init_regs: crate::json::Regs<String> = crate::json::Regs::new();
     for (i, inp) in inputs.iter().enumerate() {
         init_regs.insert(i as u32, inp.clone());
@@ -439,7 +456,11 @@ pub fn translate_int(words: &[u32], inputs: &[String]) -> Result<(Vec<String>, V
             ins & 0xFFE0_FC00,
             0xEB00_0000 | 0xAB00_0000 | 0xCB00_0000 | 0x8B00_0000
         ) {
-            let (value, new_f) = calc_flags(&read(rn, &regs)?, &read(rm, &regs)?, (ins & 0x4000_0000) != 0);
+            let (value, new_f) = calc_flags(
+                &read(rn, &regs)?,
+                &read(rm, &regs)?,
+                (ins & 0x4000_0000) != 0,
+            );
             if (ins & 0x2000_0000) != 0 {
                 flags = Some((
                     bind(new_f.0, "Bool"),
@@ -462,7 +483,8 @@ pub fn translate_int(words: &[u32], inputs: &[String]) -> Result<(Vec<String>, V
                 return Err("stack pointer operand".into());
             }
             let imm = ((ins >> 10) & 4095) as u64;
-            let (value, new_f) = calc_flags(&read(rn, &regs)?, &bv(imm, 64), (ins & 0x4000_0000) != 0);
+            let (value, new_f) =
+                calc_flags(&read(rn, &regs)?, &bv(imm, 64), (ins & 0x4000_0000) != 0);
             if (ins & 0x2000_0000) != 0 {
                 flags = Some((
                     bind(new_f.0, "Bool"),
@@ -482,10 +504,38 @@ pub fn translate_int(words: &[u32], inputs: &[String]) -> Result<(Vec<String>, V
             let test = condition((ins >> 12) & 15, flags.as_ref())?;
             let (_, new_f) = calc_flags(&read(rn, &regs)?, &read(rm, &regs)?, true);
             flags = Some((
-                bind(choose(&test, &new_f.0, if (rd & 8) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &new_f.1, if (rd & 4) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &new_f.2, if (rd & 2) != 0 { "true" } else { "false" }), "Bool"),
-                bind(choose(&test, &new_f.3, if (rd & 1) != 0 { "true" } else { "false" }), "Bool"),
+                bind(
+                    choose(
+                        &test,
+                        &new_f.0,
+                        if (rd & 8) != 0 { "true" } else { "false" },
+                    ),
+                    "Bool",
+                ),
+                bind(
+                    choose(
+                        &test,
+                        &new_f.1,
+                        if (rd & 4) != 0 { "true" } else { "false" },
+                    ),
+                    "Bool",
+                ),
+                bind(
+                    choose(
+                        &test,
+                        &new_f.2,
+                        if (rd & 2) != 0 { "true" } else { "false" },
+                    ),
+                    "Bool",
+                ),
+                bind(
+                    choose(
+                        &test,
+                        &new_f.3,
+                        if (rd & 1) != 0 { "true" } else { "false" },
+                    ),
+                    "Bool",
+                ),
             ));
         } else if (ins & 0x7FE0_0800) == 0x1A80_0000 {
             // CSEL / CSINC
@@ -518,7 +568,11 @@ pub fn translate_int(words: &[u32], inputs: &[String]) -> Result<(Vec<String>, V
             let mut value = bv(if op == 0 { !imm } else { imm }, 64);
             if op == 3 {
                 let mask = !(65535u64 << shift);
-                value = format!("(bvor (bvand {} {}) {value})", read(rd, &regs)?, bv(mask, 64));
+                value = format!(
+                    "(bvor (bvand {} {}) {value})",
+                    read(rd, &regs)?,
+                    bv(mask, 64)
+                );
             }
             if rd != 31 {
                 if rd > 17 {
@@ -648,7 +702,9 @@ pub fn discrepancy(
     words: &[u32],
     spec: &LawV1,
 ) -> Result<(usize, Option<BTreeMap<String, i64>>), String> {
-    let inputs: Vec<String> = (0..spec.input_order.len()).map(|i| format!("a{i}")).collect();
+    let inputs: Vec<String> = (0..spec.input_order.len())
+        .map(|i| format!("a{i}"))
+        .collect();
     let (defs, returns) = translate_int(words, &inputs)?;
     let out_expr = spec
         .outputs
@@ -666,11 +722,20 @@ pub fn discrepancy(
     let expected = model_bv(out_expr, &env, width)?;
     let missing = neg(&format!(
         "(or {})",
-        returns.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(" ")
+        returns
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
     ));
     let mismatch: Vec<String> = returns
         .iter()
-        .map(|(p, v)| format!("(and {p} (distinct {} expected))", extend(v, width - 64, true)))
+        .map(|(p, v)| {
+            format!(
+                "(and {p} (distinct {} expected))",
+                extend(v, width - 64, true)
+            )
+        })
         .collect();
 
     let mut q = String::from("(set-logic QF_BV)\n");
@@ -681,8 +746,13 @@ pub fn discrepancy(
         q.push_str(d);
         q.push('\n');
     }
-    q.push_str(&format!("(define-fun expected () (_ BitVec {width}) {expected})\n"));
-    q.push_str(&format!("(assert (or {missing} {}))\n(check-sat)\n", mismatch.join(" ")));
+    q.push_str(&format!(
+        "(define-fun expected () (_ BitVec {width}) {expected})\n"
+    ));
+    q.push_str(&format!(
+        "(assert (or {missing} {}))\n(check-sat)\n",
+        mismatch.join(" ")
+    ));
 
     let lines = run_z3(&q)?;
     let verdict = lines.first().map(|s| s.trim()).unwrap_or("");
@@ -725,7 +795,8 @@ pub fn verify_int_binary(spec: &LawV1, image: &[u8]) -> Result<Json, String> {
         || spec.types.values().any(|t| *t != V1Type::Int)
     {
         return Err(
-            "machine needs stateless signed i64 arguments, one i64 result and no assumptions".into(),
+            "machine needs stateless signed i64 arguments, one i64 result and no assumptions"
+                .into(),
         );
     }
     let (offset, body, _) = extract_function(image, symbol, false, 256)?;
@@ -735,7 +806,9 @@ pub fn verify_int_binary(spec: &LawV1, image: &[u8]) -> Result<Json, String> {
         return Err(format!("{symbol} differs from Law for {ex:?}"));
     }
 
-    let exe_bytes = std::env::current_exe().and_then(fs::read).unwrap_or_default();
+    let exe_bytes = std::env::current_exe()
+        .and_then(fs::read)
+        .unwrap_or_default();
 
     // Flip a condition, constant or arithmetic operation in an in-memory copy
     for (i, &w) in words.iter().enumerate() {
@@ -768,7 +841,10 @@ pub fn verify_int_binary(spec: &LawV1, image: &[u8]) -> Result<Json, String> {
             out.insert("instructions".into(), Json::Num(words.len() as f64));
             out.insert("mutation".into(), Json::Obj(mut_obj));
             out.insert("offset".into(), Json::Num(offset as f64));
-            out.insert("padding".into(), Json::Num((body.len() - 4 * words.len()) as f64));
+            out.insert(
+                "padding".into(),
+                Json::Num((body.len() - 4 * words.len()) as f64),
+            );
             out.insert("paths".into(), Json::Num(paths as f64));
             out.insert("symbol".into(), Json::Str(symbol.into()));
             out.insert("target".into(), Json::Str("arm64-macos".into()));

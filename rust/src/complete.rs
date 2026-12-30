@@ -129,7 +129,10 @@ impl CompleteEvalResult {
     pub fn to_json(&self) -> Json {
         let mut obj = BTreeMap::new();
         obj.insert("universe".into(), Json::Str(self.universe_name.clone()));
-        obj.insert("universe_digest".into(), Json::Str(self.universe_digest.clone()));
+        obj.insert(
+            "universe_digest".into(),
+            Json::Str(self.universe_digest.clone()),
+        );
         obj.insert("universe_size".into(), Json::Num(self.universe_size as f64));
         obj.insert("covered_count".into(), Json::Num(self.covered_count as f64));
         obj.insert("waived_count".into(), Json::Num(self.waived_count as f64));
@@ -236,7 +239,9 @@ pub fn check_complete_monotonicity(
         }
     }
     if parent.specs.is_some() && child.specs.is_none() {
-        return Err(format!("{tag}: complete {key} dropped inherited specs binding"));
+        return Err(format!(
+            "{tag}: complete {key} dropped inherited specs binding"
+        ));
     }
     if parent.receipt.is_some() && child.receipt.is_none() {
         return Err(format!(
@@ -343,8 +348,8 @@ fn check_executable_spec_binding(
         .rsplit(|c| c == '.' || c == ':')
         .find(|s| !s.is_empty())
         .unwrap_or(lookup_sym);
-    let symbol_hit = token_matches(spec_tokens, lookup_sym, 3)
-        || token_matches(spec_tokens, short_sym, 3);
+    let symbol_hit =
+        token_matches(spec_tokens, lookup_sym, 3) || token_matches(spec_tokens, short_sym, 3);
 
     if !sig.variants.is_empty() {
         let matched = sig
@@ -431,7 +436,12 @@ pub fn parse_registry(
             .get("status")
             .or_else(|| obj.get("kind"))
             .and_then(Json::as_str)
-            .ok_or_else(|| format!("registry entry {} missing string 'status'", key.canonical_id()))?;
+            .ok_or_else(|| {
+                format!(
+                    "registry entry {} missing string 'status'",
+                    key.canonical_id()
+                )
+            })?;
         let status_lc = status_raw.to_ascii_lowercase();
         let parsed = match status_lc.as_str() {
             "waived" | "stateless" => {
@@ -451,14 +461,8 @@ pub fn parse_registry(
                 }
                 LedgerStatus::Waived
             }
-            "modeled"
-            | "proved"
-            | "covered"
-            | "empirical"
-            | "spec_code_bound"
-            | "inductive_proved"
-            | "trace_refined"
-            | "machine_proved" => {
+            "modeled" | "proved" | "covered" | "empirical" | "spec_code_bound"
+            | "inductive_proved" | "trace_refined" | "machine_proved" => {
                 let spec = obj
                     .get("spec")
                     .and_then(Json::as_str)
@@ -558,9 +562,9 @@ pub fn parse_registry(
         Json::Obj(top) => {
             if let Some(entries) = top.get("entries").and_then(Json::as_arr) {
                 for item in entries {
-                    let obj = item
-                        .as_obj()
-                        .ok_or_else(|| "registry 'entries' elements must be JSON objects".to_string())?;
+                    let obj = item.as_obj().ok_or_else(|| {
+                        "registry 'entries' elements must be JSON objects".to_string()
+                    })?;
                     let key = parse_entry_obj(obj)?;
                     ingest_entry(key, obj)?;
                 }
@@ -649,9 +653,7 @@ impl SpecReceipt {
     }
 
     pub fn is_trace_refined(&self, min_trace_rows: usize) -> bool {
-        self.is_inductive_proved()
-            && !self.trace_failed
-            && self.trace_rows >= min_trace_rows as u64
+        self.is_inductive_proved() && !self.trace_failed && self.trace_rows >= min_trace_rows as u64
     }
 
     pub fn is_machine_proved(&self, min_trace_rows: usize) -> bool {
@@ -667,10 +669,7 @@ fn json_u64(v: Option<&Json>) -> Option<u64> {
     }
 }
 
-fn ingest_receipt_record(
-    entry: &mut SpecReceipt,
-    obj: &BTreeMap<String, Json>,
-) {
+fn ingest_receipt_record(entry: &mut SpecReceipt, obj: &BTreeMap<String, Json>) {
     entry.seen_any = true;
     let passed = match obj.get("passed") {
         Some(Json::Bool(b)) => *b,
@@ -682,10 +681,7 @@ fn ingest_receipt_record(
         entry.all_passed = false;
     }
 
-    let engine = obj
-        .get("engine")
-        .and_then(Json::as_str)
-        .unwrap_or("");
+    let engine = obj.get("engine").and_then(Json::as_str).unwrap_or("");
 
     if let Some(ob) = json_u64(obj.get("obligations")) {
         entry.obligations = entry.obligations.saturating_add(ob);
@@ -776,9 +772,9 @@ pub fn parse_solver_receipt(
             }
             Json::Arr(items) => {
                 for item in items {
-                    let obj = item
-                        .as_obj()
-                        .ok_or_else(|| "receipt 'specs' array elements must be objects".to_string())?;
+                    let obj = item.as_obj().ok_or_else(|| {
+                        "receipt 'specs' array elements must be objects".to_string()
+                    })?;
                     let raw_spec = obj
                         .get("spec")
                         .or_else(|| obj.get("file"))
@@ -827,10 +823,7 @@ pub fn parse_solver_receipt(
 // Baseline tier parser (Axiom A3 per-entity no-downgrade)
 // ---------------------------------------------------------------------------
 
-pub fn parse_baseline_tiers(
-    doc: &Json,
-    rule_name: &str,
-) -> Result<BTreeMap<String, Tier>, String> {
+pub fn parse_baseline_tiers(doc: &Json, rule_name: &str) -> Result<BTreeMap<String, Tier>, String> {
     let top = doc
         .as_obj()
         .ok_or_else(|| "completeness baseline must be a JSON object".to_string())?;
@@ -840,15 +833,11 @@ pub fn parse_baseline_tiers(
         let rule_obj = comp
             .get(rule_name)
             .and_then(Json::as_obj)
-            .ok_or_else(|| {
-                format!("baseline JSON missing completeness.{rule_name}")
-            })?;
+            .ok_or_else(|| format!("baseline JSON missing completeness.{rule_name}"))?;
         rule_obj
             .get("entity_tiers")
             .and_then(Json::as_obj)
-            .ok_or_else(|| {
-                format!("baseline JSON missing completeness.{rule_name}.entity_tiers")
-            })?
+            .ok_or_else(|| format!("baseline JSON missing completeness.{rule_name}.entity_tiers"))?
     } else if let Some(et) = top.get("entity_tiers").and_then(Json::as_obj) {
         et
     } else if let Some(ents) = top.get("entities").and_then(Json::as_obj) {
@@ -1331,13 +1320,14 @@ pub fn run_live_drop_falsification(
     live_res: &CompleteEvalResult,
 ) -> Result<(), String> {
     // Find a real covered entity in M
-    let first_covered: Option<(&EntityKey, Option<&String>)> = universe
-        .entities
-        .keys()
-        .find_map(|k| match registry.get(k) {
-            Some(LedgerStatus::Covered { spec: sp, .. }) => Some((k, sp.as_ref())),
-            _ => None,
-        });
+    let first_covered: Option<(&EntityKey, Option<&String>)> =
+        universe
+            .entities
+            .keys()
+            .find_map(|k| match registry.get(k) {
+                Some(LedgerStatus::Covered { spec: sp, .. }) => Some((k, sp.as_ref())),
+                _ => None,
+            });
 
     if let Some((key, sp_opt)) = first_covered {
         // Mutation 1: If receipts are active and min_tier >= InductiveProved, set proved = 0 on one real spec
@@ -1483,7 +1473,12 @@ mod tests {
             r#"{"entries":[{"file":"src/a.rs","name":"LeaseState","status":"modeled","spec":"specs/lease.spock"}]}"#,
         )
         .unwrap();
-        let reg = parse_registry(&reg_doc, Path::new("/repo"), ExtractorKind::RustStateMachines).unwrap();
+        let reg = parse_registry(
+            &reg_doc,
+            Path::new("/repo"),
+            ExtractorKind::RustStateMachines,
+        )
+        .unwrap();
 
         let rc_doc = json::parse_strict(
             r#"{
@@ -1739,7 +1734,7 @@ type JobStatus = | queued | running | done;
         let v1_law = repo.join("specs/completeness_v1.law");
         std::fs::write(
             &v1_law,
-            r#"law MahiCompletenessV1
+            r#"law AppCompletenessV1
 abi contract
 
 sources prod_rs = "src/**/*.rs"
@@ -1813,9 +1808,9 @@ reject  rust_size: universe_size(rust_sms) = 0, covered_count(rust_sms) = 0, gap
 
         // 2. Test `law ratchet` auto-tightens complete max_gaps/max_waivers AND tier_ratio/covered_ratio
         let v2_law = repo.join("specs/completeness_v2.law");
-        let rrep = crate::ratchet::run(&v1_law, &v2_law, None, Some(&repo), Some(&arts), false)
-            .unwrap();
-        assert_eq!(rrep.next_name, "MahiCompletenessV2");
+        let rrep =
+            crate::ratchet::run(&v1_law, &v2_law, None, Some(&repo), Some(&arts), false).unwrap();
+        assert_eq!(rrep.next_name, "AppCompletenessV2");
         let v2_src = std::fs::read_to_string(&v2_law).unwrap();
         assert!(v2_src.contains("max_waivers 1"), "{v2_src}");
         assert!(v2_src.contains("max_gaps 0"), "{v2_src}");
@@ -1938,7 +1933,8 @@ complete rust_sm_closure on rust_sms
 "#,
         )
         .unwrap();
-        let err = crate::contract::verify(&bl_law, Some(&repo), Some(&arts), None, false).unwrap_err();
+        let err =
+            crate::contract::verify(&bl_law, Some(&repo), Some(&arts), None, false).unwrap_err();
         assert!(err.contains("per-entity monotonic downgrade"), "{err}");
 
         // 6. Short waiver reason (< 12 chars) MUST FAIL
@@ -1973,7 +1969,8 @@ complete rust_sm_closure on rust_sms
 "#,
         )
         .unwrap();
-        let err = crate::contract::verify(&short_w, Some(&repo), Some(&arts), None, false).unwrap_err();
+        let err =
+            crate::contract::verify(&short_w, Some(&repo), Some(&arts), None, false).unwrap_err();
         assert!(err.contains("length >= 12"), "{err}");
 
         // 7. Umbrella fan-in breach (max_fan_in 1 when lease.spock covers 2 entities) MUST FAIL
@@ -1998,8 +1995,8 @@ complete rust_sm_closure on rust_sms
 "#,
         )
         .unwrap();
-        let err =
-            crate::contract::verify(&fan_breach, Some(&repo), Some(&arts), None, false).unwrap_err();
+        let err = crate::contract::verify(&fan_breach, Some(&repo), Some(&arts), None, false)
+            .unwrap_err();
         assert!(err.contains("umbrella spec"), "{err}");
 
         // 8. Cross-engine Lean receipt with 0 sorry / 0 axiom passes, while sorry > 0 fails
@@ -2080,9 +2077,8 @@ complete rust_lean on rust_sms
 "#,
         )
         .unwrap();
-        let err =
-            crate::contract::verify(&lean_sorry_law, Some(&repo), Some(&arts), None, false)
-                .unwrap_err();
+        let err = crate::contract::verify(&lean_sorry_law, Some(&repo), Some(&arts), None, false)
+            .unwrap_err();
         assert!(err.contains("failed inductive proof check"), "{err}");
 
         let _ = std::fs::remove_dir_all(&tmp);

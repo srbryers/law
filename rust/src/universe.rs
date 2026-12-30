@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::lexer::{self, LangStyle, StructTokKind, StructToken};
+use crate::pattern::Pattern;
 use crate::sha256::sha256_hex;
 
 #[cfg_attr(test, derive(Debug))]
@@ -16,6 +17,8 @@ use crate::sha256::sha256_hex;
 // universal-law:stateless(universe extractor kind tag)
 pub enum ExtractorKind {
     Files,
+    ExportedSymbols,
+    PatternMatches,
     RustStateMachines,
     TsStateMachines,
     SwiftStateMachines,
@@ -28,6 +31,8 @@ impl ExtractorKind {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "files" => Some(Self::Files),
+            "exported_symbols" => Some(Self::ExportedSymbols),
+            "pattern_matches" => Some(Self::PatternMatches),
             "rust_state_machines" => Some(Self::RustStateMachines),
             "ts_state_machines" => Some(Self::TsStateMachines),
             "swift_state_machines" => Some(Self::SwiftStateMachines),
@@ -41,6 +46,8 @@ impl ExtractorKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Files => "files",
+            Self::ExportedSymbols => "exported_symbols",
+            Self::PatternMatches => "pattern_matches",
             Self::RustStateMachines => "rust_state_machines",
             Self::TsStateMachines => "ts_state_machines",
             Self::SwiftStateMachines => "swift_state_machines",
@@ -94,6 +101,15 @@ pub struct BridgeMeta {
 }
 
 #[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct EntityMetrics {
+    pub lines: usize,
+    pub exports: usize,
+    pub functions: usize,
+    pub state_hooks: usize,
+}
+
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, PartialEq, Eq)]
 pub struct EntitySig {
     pub kind: String,
@@ -101,6 +117,7 @@ pub struct EntitySig {
     pub variants: Vec<String>,
     pub race: Option<RaceMeta>,
     pub bridge: Option<BridgeMeta>,
+    pub metrics: Option<EntityMetrics>,
 }
 
 impl EntitySig {
@@ -111,6 +128,18 @@ impl EntitySig {
             variants,
             race: None,
             bridge: None,
+            metrics: None,
+        }
+    }
+
+    pub fn with_metrics(kind: impl Into<String>, line: usize, metrics: EntityMetrics) -> Self {
+        Self {
+            kind: kind.into(),
+            line,
+            variants: Vec::new(),
+            race: None,
+            bridge: None,
+            metrics: Some(metrics),
         }
     }
 }
@@ -175,12 +204,13 @@ pub fn compute_universe_digest(
                 .unwrap_or_else(|| "none".into());
             line.push_str(&format!(
                 "|bridge:{}|emit:{}|recv:{}|js_ms:{}|fence:{}|async:{}",
-                b.channel,
-                b.has_emitter,
-                b.has_receiver,
-                ms,
-                b.has_native_fence,
-                b.native_async_op
+                b.channel, b.has_emitter, b.has_receiver, ms, b.has_native_fence, b.native_async_op
+            ));
+        }
+        if let Some(m) = &sig.metrics {
+            line.push_str(&format!(
+                "|metrics:L{}E{}F{}H{}",
+                m.lines, m.exports, m.functions, m.state_hooks
             ));
         }
         lines.push(line);
@@ -193,11 +223,13 @@ pub fn normalize_rel_path(path: &Path, root: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-/// Extract a deterministic closed-world universe from resolved source files.
-/// Enforces Axiom A1 (non-vacuous universe): fails if `|U| == 0`.
-pub fn extract_universe(
+/// Extended universe extractor supporting `matching "<regex>"` and optional empty-allowed
+/// semantics (used when a `singularity` rule explicitly enforces `max_count 0`).
+pub fn extract_universe_with_options(
     name: &str,
     kind: ExtractorKind,
+    pattern: Option<&Pattern>,
+    allow_empty: bool,
     files: &[PathBuf],
     source_bytes: &BTreeMap<PathBuf, Vec<u8>>,
     root: &Path,
@@ -211,26 +243,36 @@ pub fn extract_universe(
     } else {
         for path in files {
             let rel = normalize_rel_path(path, root);
-            if kind == ExtractorKind::Files {
-                entities.insert(
-                    EntityKey {
-                        rel_path: rel.clone(),
-                        symbol: rel,
-                    },
-                    EntitySig::simple("file", 1, Vec::new()),
-                );
-                continue;
-            }
-            let bytes = source_bytes
-                .get(path)
-                .ok_or_else(|| format!("universe {name}: missing cached source {}", path.display()))?;
-            let text = std::str::from_utf8(bytes)
-                .map_err(|e| format!("universe {name}: invalid UTF-8 in {}: {e}", path.display()))?;
+            let bytes = source_bytes.get(path).ok_or_else(|| {
+                format!("universe {name}: missing cached source {}", path.display())
+            })?;
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                format!("universe {name}: invalid UTF-8 in {}: {e}", path.display())
+            })?;
 
             match kind {
-                ExtractorKind::Files
-                | ExtractorKind::AsyncRaces
-                | ExtractorKind::BridgePairs => unreachable!(),
+                ExtractorKind::AsyncRaces | ExtractorKind::BridgePairs => unreachable!(),
+                ExtractorKind::Files => {
+                    let metrics = compute_file_metrics(path, text);
+                    entities.insert(
+                        EntityKey {
+                            rel_path: rel.clone(),
+                            symbol: rel,
+                        },
+                        EntitySig::with_metrics("file", 1, metrics),
+                    );
+                }
+                ExtractorKind::ExportedSymbols => {
+                    extract_exported_symbols_file(&rel, path, text, pattern, &mut entities);
+                }
+                ExtractorKind::PatternMatches => {
+                    let pat = pattern.ok_or_else(|| {
+                        format!(
+                            "universe {name} (pattern_matches): requires `matching \"<pattern>\"`"
+                        )
+                    })?;
+                    extract_pattern_matches_file(&rel, path, text, pat, &mut entities);
+                }
                 ExtractorKind::RustStateMachines => extract_rust_file(&rel, text, &mut entities),
                 ExtractorKind::TsStateMachines => extract_ts_file(&rel, text, &mut entities),
                 ExtractorKind::SwiftStateMachines => extract_swift_file(&rel, text, &mut entities),
@@ -241,7 +283,7 @@ pub fn extract_universe(
         }
     }
 
-    if entities.is_empty() {
+    if entities.is_empty() && !allow_empty {
         return Err(format!(
             "universe {name} ({}): extracted 0 entities from {} file(s) (vacuous universe rejected)",
             kind.as_str(),
@@ -435,7 +477,11 @@ fn extract_rust_enum_variants(toks: &[StructToken<'_>], open_brace: usize) -> (V
     (variants, close_after)
 }
 
-fn impl_block_has_mut_self(toks: &[StructToken<'_>], open_brace: usize, close_after: usize) -> bool {
+fn impl_block_has_mut_self(
+    toks: &[StructToken<'_>],
+    open_brace: usize,
+    close_after: usize,
+) -> bool {
     let body_end = close_after.saturating_sub(1);
     let mut i = open_brace + 1;
     let mut depth = 0usize;
@@ -452,7 +498,11 @@ fn impl_block_has_mut_self(toks: &[StructToken<'_>], open_brace: usize, close_af
         }
         if depth == 0 && is_ident(toks, i, "fn") {
             let mut k = i + 1;
-            while k < body_end && !is_punct(toks, k, b'(') && !is_punct(toks, k, b'{') && !is_punct(toks, k, b';') {
+            while k < body_end
+                && !is_punct(toks, k, b'(')
+                && !is_punct(toks, k, b'{')
+                && !is_punct(toks, k, b';')
+            {
                 k += 1;
             }
             if is_punct(toks, k, b'(') {
@@ -678,7 +728,12 @@ pub fn extract_ts_file(rel: &str, src: &str, out: &mut BTreeMap<EntityKey, Entit
                     k += 1;
                 }
                 if is_punct(&toks, k, b'{') {
-                    scope_stack.push((brace_depth + 1, fname.to_string(), toks[i].line, Vec::new()));
+                    scope_stack.push((
+                        brace_depth + 1,
+                        fname.to_string(),
+                        toks[i].line,
+                        Vec::new(),
+                    ));
                 }
             }
         }
@@ -1208,9 +1263,9 @@ fn scan_sql_fragment(
                                 if let StructTokKind::Str(val) = &toks[k + 2].kind {
                                     if !val.is_empty() {
                                         let key = format!("{table}.{col}");
-                                        let entry = update_vals
-                                            .entry(key)
-                                            .or_insert_with(|| (base_line + toks[i].line - 1, BTreeSet::new()));
+                                        let entry = update_vals.entry(key).or_insert_with(|| {
+                                            (base_line + toks[i].line - 1, BTreeSet::new())
+                                        });
                                         entry.1.insert(val.to_string());
                                     }
                                     k += 3;
@@ -1244,7 +1299,10 @@ pub fn extract_sql_file(
         for tok in host_toks {
             if let StructTokKind::Str(s) = tok.kind {
                 let upper = s.to_ascii_uppercase();
-                if upper.contains("CHECK") || upper.contains("CREATE TYPE") || upper.contains("UPDATE ") {
+                if upper.contains("CHECK")
+                    || upper.contains("CREATE TYPE")
+                    || upper.contains("UPDATE ")
+                {
                     scan_sql_fragment(rel, tok.line, &s, out, &mut update_vals);
                 }
             }
@@ -1352,9 +1410,7 @@ pub fn is_fence_ident(id: &str) -> bool {
     if lower.ends_with("_seq")
         || lower.starts_with("seq_")
         || (id.len() > 3 && id.ends_with("Seq"))
-        || (id.len() > 3
-            && id.starts_with("seq")
-            && id.as_bytes()[3].is_ascii_uppercase())
+        || (id.len() > 3 && id.starts_with("seq") && id.as_bytes()[3].is_ascii_uppercase())
     {
         return true;
     }
@@ -1501,18 +1557,12 @@ impl ConstTable {
                             if let Some(v) = val_opt {
                                 // Ensure the property value ends cleanly at `,`, `}`, or newline
                                 let end_ok = toks.get(i + 3).map_or(true, |t| {
-                                    matches!(
-                                        t.kind,
-                                        StructTokKind::Punct(b',' | b'}' | b';')
-                                    ) || t.line > toks[i + 2].line
+                                    matches!(t.kind, StructTokKind::Punct(b',' | b'}' | b';'))
+                                        || t.line > toks[i + 2].line
                                 });
                                 if end_ok {
                                     fp.insert(prop.to_string(), v);
-                                    Self::insert_global(
-                                        &mut tbl.global_props,
-                                        prop.to_string(),
-                                        v,
-                                    );
+                                    Self::insert_global(&mut tbl.global_props, prop.to_string(), v);
                                 }
                             }
                         }
@@ -1530,8 +1580,10 @@ fn parse_rust_duration_ms(toks: &[StructToken<'_>], start: usize, end: usize) ->
     let mut i = start;
     while i + 2 < end {
         if let Some(id) = as_ident(toks, i) {
-            if matches!(id, "from_millis" | "from_secs" | "from_secs_f64" | "from_secs_f32")
-                && is_punct(toks, i + 1, b'(')
+            if matches!(
+                id,
+                "from_millis" | "from_secs" | "from_secs_f64" | "from_secs_f32"
+            ) && is_punct(toks, i + 1, b'(')
             {
                 if let Some(num_s) = as_num(toks, i + 2) {
                     if let Some(v) = parse_num_f64(num_s) {
@@ -1684,7 +1736,11 @@ fn collect_js_fn_scopes(toks: &[StructToken<'_>]) -> Vec<FnScope> {
                 Some(nm) => (nm.to_string(), i + 2),
                 None => (String::new(), i + 1),
             };
-            while k < n && !is_punct(toks, k, b'(') && !is_punct(toks, k, b'{') && !is_punct(toks, k, b';') {
+            while k < n
+                && !is_punct(toks, k, b'(')
+                && !is_punct(toks, k, b'{')
+                && !is_punct(toks, k, b';')
+            {
                 k += 1;
             }
             if is_punct(toks, k, b'(') {
@@ -1718,7 +1774,8 @@ fn collect_js_fn_scopes(toks: &[StructToken<'_>]) -> Vec<FnScope> {
                 }
                 if is_punct(toks, b, b'=') && b > 0 {
                     if let Some(nm) = as_ident(toks, b - 1) {
-                        if b >= 2 && matches!(as_ident(toks, b - 2), Some("const" | "let" | "var")) {
+                        if b >= 2 && matches!(as_ident(toks, b - 2), Some("const" | "let" | "var"))
+                        {
                             fname = nm.to_string();
                             break;
                         }
@@ -1810,7 +1867,10 @@ fn find_js_cancel_hooks(toks: &[StructToken<'_>], scopes: &[FnScope]) -> BTreeSe
             let (args, _) = split_call_args(toks, i + 1);
             if args.len() >= 2 {
                 if let Some(ev) = as_str(toks, args[0].0) {
-                    if matches!(ev, "pagehide" | "beforeunload" | "unload" | "visibilitychange") {
+                    if matches!(
+                        ev,
+                        "pagehide" | "beforeunload" | "unload" | "visibilitychange"
+                    ) {
                         let (h_start, h_end) = args[1];
                         let cancels = if h_end == h_start + 1 {
                             as_ident(toks, h_start).is_some_and(|hname| {
@@ -1957,10 +2017,7 @@ fn extract_js_async_races(
                         if id == "await" {
                             triggers.insert("await".to_string());
                         } else if is_punct(toks, k + 1, b'(')
-                            && matches!(
-                                id,
-                                "fetch" | "then" | "setTimeout" | "addEventListener"
-                            )
+                            && matches!(id, "fetch" | "then" | "setTimeout" | "addEventListener")
                         {
                             triggers.insert(id.to_string());
                         }
@@ -2047,6 +2104,7 @@ fn extract_js_async_races(
                                 side_effects: triggers.into_iter().collect(),
                             }),
                             bridge: None,
+                            metrics: None,
                         },
                     );
                 }
@@ -2076,7 +2134,11 @@ fn extract_js_async_races(
                 let mut side_effects = BTreeSet::new();
                 let mut non_catch_clear = false;
                 let mut k = if s_open == 0 { 0 } else { s_open + 1 };
-                let s_body_end = if s_close == n { n } else { s_close.saturating_sub(1) };
+                let s_body_end = if s_close == n {
+                    n
+                } else {
+                    s_close.saturating_sub(1)
+                };
                 while k < s_body_end {
                     if k >= i && k < call_close {
                         k = call_close;
@@ -2145,6 +2207,7 @@ fn extract_js_async_races(
                                 side_effects: side_effects.into_iter().collect(),
                             }),
                             bridge: None,
+                            metrics: None,
                         },
                     );
                 }
@@ -2152,10 +2215,7 @@ fn extract_js_async_races(
         }
 
         // 2b. Standalone `.then(cb)` mutating shared navigation/state (outside useEffect)
-        if is_punct(toks, i, b'.')
-            && is_ident(toks, i + 1, "then")
-            && is_punct(toks, i + 2, b'(')
-        {
+        if is_punct(toks, i, b'.') && is_ident(toks, i + 1, "then") && is_punct(toks, i + 2, b'(') {
             let inside_effect = effect_ranges.iter().any(|&(es, ee)| i >= es && i < ee);
             if !inside_effect {
                 let line = toks[i + 1].line;
@@ -2196,6 +2256,7 @@ fn extract_js_async_races(
                                     side_effects: muts.into_iter().collect(),
                                 }),
                                 bridge: None,
+                                metrics: None,
                             },
                         );
                     }
@@ -2349,7 +2410,9 @@ fn extract_swift_async_races(
                         .iter()
                         .rev()
                         .find(|(nm, open, _, _)| nm == cname && *open < i)
-                        .map(|(nm, open, close_after, ln)| (*open, *close_after, *ln, Some(nm.as_str())))
+                        .map(|(nm, open, close_after, ln)| {
+                            (*open, *close_after, *ln, Some(nm.as_str()))
+                        })
                 } else {
                     None
                 }
@@ -2392,6 +2455,7 @@ fn extract_swift_async_races(
                                     side_effects: muts.into_iter().collect(),
                                 }),
                                 bridge: None,
+                                metrics: None,
                             },
                         );
                     }
@@ -2409,8 +2473,11 @@ fn extract_swift_async_races(
                 let after_paren = skip_balanced(toks, i + 1, b'(', b')');
                 if is_punct(toks, after_paren, b'{') && emitted_closure_starts.insert(after_paren) {
                     let close_after = skip_balanced(toks, after_paren, b'{', b'}');
-                    let muts =
-                        swift_closure_mutations(toks, after_paren + 1, close_after.saturating_sub(1));
+                    let muts = swift_closure_mutations(
+                        toks,
+                        after_paren + 1,
+                        close_after.saturating_sub(1),
+                    );
                     if !muts.is_empty() {
                         let c_line = toks[i].line;
                         let fenced =
@@ -2435,6 +2502,7 @@ fn extract_swift_async_races(
                                     side_effects: muts.into_iter().collect(),
                                 }),
                                 bridge: None,
+                                metrics: None,
                             },
                         );
                     }
@@ -2458,7 +2526,11 @@ fn extract_swift_async_races(
             let mut side_effects = BTreeSet::new();
             let mut has_cancel = false;
             let mut k = if s_open == 0 { 0 } else { s_open + 1 };
-            let s_end = if s_close == n { n } else { s_close.saturating_sub(1) };
+            let s_end = if s_close == n {
+                n
+            } else {
+                s_close.saturating_sub(1)
+            };
             while k < s_end {
                 if k >= i && k < cb_close {
                     k = cb_close;
@@ -2479,9 +2551,7 @@ fn extract_swift_async_races(
                         )
                     {
                         side_effects.insert(id.to_string());
-                    } else if is_punct(toks, k + 1, b'(')
-                        && matches!(id, "cancel" | "invalidate")
-                    {
+                    } else if is_punct(toks, k + 1, b'(') && matches!(id, "cancel" | "invalidate") {
                         has_cancel = true;
                     }
                 }
@@ -2515,6 +2585,7 @@ fn extract_swift_async_races(
                             side_effects: side_effects.into_iter().collect(),
                         }),
                         bridge: None,
+                        metrics: None,
                     },
                 );
             }
@@ -2647,6 +2718,7 @@ fn extract_rust_async_races(
                                     side_effects: side_effects.into_iter().collect(),
                                 }),
                                 bridge: None,
+                                metrics: None,
                             },
                         );
                     }
@@ -2710,6 +2782,7 @@ fn extract_rust_async_races(
                                 side_effects: muts.into_iter().collect(),
                             }),
                             bridge: None,
+                            metrics: None,
                         },
                     );
                 }
@@ -2925,7 +2998,7 @@ fn scan_js_bridges(
 ) {
     let n = toks.len();
     let scopes = collect_js_fn_scopes(toks);
-    // Track local aliases like `const iosReloadHandler = win.webkit?.messageHandlers?.mahiReload;`
+    // Track local aliases like `const iosReloadHandler = win.webkit?.messageHandlers?.appReload;`
     let mut handler_aliases: BTreeMap<String, String> = BTreeMap::new();
 
     let mut i = 0usize;
@@ -2935,10 +3008,7 @@ fn scan_js_bridges(
             if let Some(alias) = as_ident(toks, i + 1) {
                 if is_punct(toks, i + 2, b'=') {
                     let mut k = i + 3;
-                    while k + 4 < n
-                        && !is_punct(toks, k, b';')
-                        && toks[k].line == toks[i].line
-                    {
+                    while k + 4 < n && !is_punct(toks, k, b';') && toks[k].line == toks[i].line {
                         if is_ident(toks, k, "webkit")
                             && is_punct(toks, k + 1, b'.')
                             && is_ident(toks, k + 2, "messageHandlers")
@@ -3032,8 +3102,10 @@ fn scan_js_bridges(
         if is_ident(toks, i, "cefQuery") && is_punct(toks, i + 1, b'(') {
             let call_close = skip_balanced(toks, i + 1, b'(', b')');
             for k in (i + 2)..call_close {
-                if matches!(as_ident(toks, k), Some("request" | "channel" | "name" | "kind"))
-                    && is_punct(toks, k + 1, b':')
+                if matches!(
+                    as_ident(toks, k),
+                    Some("request" | "channel" | "name" | "kind")
+                ) && is_punct(toks, k + 1, b':')
                 {
                     if let Some(ch) = as_str(toks, k + 2) {
                         if !ch.is_empty() {
@@ -3095,11 +3167,7 @@ fn inspect_swift_handler_body(
     (has_async, has_fence)
 }
 
-fn scan_swift_bridges(
-    rel: &str,
-    toks: &[StructToken<'_>],
-    acc: &mut BTreeMap<String, BridgeAcc>,
-) {
+fn scan_swift_bridges(rel: &str, toks: &[StructToken<'_>], acc: &mut BTreeMap<String, BridgeAcc>) {
     let n = toks.len();
     let named_closures = collect_swift_named_closures(toks);
     // Track local string variables containing CustomEvent('...') for `evaluateJavaScript(js)`
@@ -3178,9 +3246,7 @@ fn scan_swift_bridges(
         }
 
         // 2. `case "<channel>"` inside `userContentController`
-        if is_ident(toks, i, "case")
-            && ucc_ranges.iter().any(|&(s, e)| i > s && i < e)
-        {
+        if is_ident(toks, i, "case") && ucc_ranges.iter().any(|&(s, e)| i > s && i < e) {
             if let Some(ch) = as_str(toks, i + 1) {
                 if !ch.is_empty() {
                     let ln = toks[i].line;
@@ -3208,12 +3274,8 @@ fn scan_swift_bridges(
                         }
                         k += 1;
                     }
-                    let (has_async, has_fence) = inspect_swift_handler_body(
-                        toks,
-                        body_start + 1,
-                        k,
-                        &named_closures,
-                    );
+                    let (has_async, has_fence) =
+                        inspect_swift_handler_body(toks, body_start + 1, k, &named_closures);
                     let entry = acc.entry(ch.to_string()).or_default();
                     entry.receivers.insert(format!("{rel}:{ln}"));
                     entry.record_line(ln);
@@ -3250,11 +3312,7 @@ fn scan_swift_bridges(
     }
 }
 
-fn scan_rust_bridges(
-    rel: &str,
-    toks: &[StructToken<'_>],
-    acc: &mut BTreeMap<String, BridgeAcc>,
-) {
+fn scan_rust_bridges(rel: &str, toks: &[StructToken<'_>], acc: &mut BTreeMap<String, BridgeAcc>) {
     let n = toks.len();
     let scopes = collect_rust_fn_scopes(toks);
     let mut i = 0usize;
@@ -3328,7 +3386,8 @@ fn scan_rust_bridges(
                         entry.record_line(ln);
                         entry.has_native_fence |= range_has_fence(toks, i + 3, arm_end);
                         for k in (i + 3)..arm_end {
-                            if matches!(as_ident(toks, k), Some("await" | "spawn" | "remove_data")) {
+                            if matches!(as_ident(toks, k), Some("await" | "spawn" | "remove_data"))
+                            {
                                 entry.native_async_op = true;
                             }
                         }
@@ -3405,6 +3464,7 @@ pub fn extract_bridge_pairs_from_sources(
                     has_native_fence: b.has_native_fence,
                     native_async_op: b.native_async_op,
                 }),
+                metrics: None,
             },
         );
     }
@@ -3434,6 +3494,812 @@ fn extract_bridge_pairs_universe(
     let refs: Vec<(&str, &str)> = owned.iter().map(|(r, t)| (r.as_str(), *t)).collect();
     *out = extract_bridge_pairs_from_sources(&refs);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Generic Law v2.3 extractors: `files` metrics, `exported_symbols`, `pattern_matches`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+// universal-law:stateless(source language classification for generic extractors)
+enum GenericLang {
+    TsJs,
+    Rust,
+    Swift,
+    Python,
+    Go,
+    Other,
+}
+
+impl GenericLang {
+    fn from_path(path: &Path) -> Self {
+        let lower = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            Self::TsJs
+        } else if lower.ends_with(".rs") {
+            Self::Rust
+        } else if lower.ends_with(".swift") {
+            Self::Swift
+        } else if lower.ends_with(".py") {
+            Self::Python
+        } else if lower.ends_with(".go") {
+            Self::Go
+        } else {
+            Self::Other
+        }
+    }
+}
+
+struct ExportedItem {
+    symbol: String,
+    kind: &'static str,
+    start_line: usize,
+    end_line: usize,
+    is_function: bool,
+    state_hooks: usize,
+}
+
+fn is_state_hook_ident(id: &str) -> bool {
+    matches!(
+        id,
+        "useState"
+            | "useReducer"
+            | "useEffect"
+            | "useLayoutEffect"
+            | "useRef"
+            | "useMemo"
+            | "useCallback"
+            | "State"
+            | "StateObject"
+            | "ObservedObject"
+    )
+}
+
+fn count_hooks_in_tokens(toks: &[StructToken<'_>], start: usize, end: usize) -> usize {
+    let mut count = 0usize;
+    let limit = end.min(toks.len());
+    for i in start..limit {
+        if let Some(id) = as_ident(toks, i) {
+            if matches!(
+                id,
+                "useState"
+                    | "useReducer"
+                    | "useEffect"
+                    | "useLayoutEffect"
+                    | "useRef"
+                    | "useMemo"
+                    | "useCallback"
+            ) && is_punct(toks, i + 1, b'(')
+            {
+                count += 1;
+            } else if i > start
+                && is_punct(toks, i - 1, b'@')
+                && matches!(id, "State" | "StateObject" | "ObservedObject")
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn end_line_of_tok_range(
+    toks: &[StructToken<'_>],
+    start: usize,
+    end_excl: usize,
+    fallback: usize,
+) -> usize {
+    if end_excl > start && end_excl <= toks.len() {
+        toks[end_excl - 1].line.max(fallback)
+    } else {
+        fallback
+    }
+}
+
+fn scan_stmt_end(toks: &[StructToken<'_>], start: usize) -> usize {
+    let n = toks.len();
+    let mut i = start;
+    while i < n {
+        if is_punct(toks, i, b'{') {
+            return skip_balanced(toks, i, b'{', b'}');
+        }
+        if is_punct(toks, i, b';') {
+            return i + 1;
+        }
+        if i > start
+            && toks[i].line > toks[i - 1].line
+            && matches!(
+                as_ident(toks, i),
+                Some(
+                    "export"
+                        | "import"
+                        | "function"
+                        | "class"
+                        | "interface"
+                        | "type"
+                        | "enum"
+                        | "const"
+                        | "let"
+                        | "var"
+                )
+            )
+        {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn scan_ts_js_exports(toks: &[StructToken<'_>]) -> (Vec<ExportedItem>, usize, usize) {
+    let n = toks.len();
+    let mut items = Vec::new();
+    let mut total_functions = 0usize;
+    let total_hooks = count_hooks_in_tokens(toks, 0, n);
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        if is_ident(toks, i, "function") || (is_punct(toks, i, b'=') && is_punct(toks, i + 1, b'>'))
+        {
+            total_functions += 1;
+        }
+
+        if brace_depth == 0 && is_ident(toks, i, "export") {
+            let start_line = toks[i].line;
+            let mut k = i + 1;
+            let mut is_default = false;
+            if is_ident(toks, k, "default") {
+                is_default = true;
+                k += 1;
+            }
+            if is_ident(toks, k, "declare") {
+                k += 1;
+            }
+            if is_ident(toks, k, "abstract") || is_ident(toks, k, "async") {
+                k += 1;
+            }
+            if is_ident(toks, k, "type") && is_punct(toks, k + 1, b'{') {
+                k += 1;
+            }
+
+            // `export { Foo, Bar as Baz }`
+            if is_punct(toks, k, b'{') {
+                let end = skip_balanced(toks, k, b'{', b'}');
+                let mut j = k + 1;
+                while j < end.saturating_sub(1) {
+                    if let Some(first_name) = as_ident(toks, j) {
+                        if first_name == "type" {
+                            j += 1;
+                            continue;
+                        }
+                        let mut exported_name = first_name;
+                        if is_ident(toks, j + 1, "as") {
+                            if let Some(alias) = as_ident(toks, j + 2) {
+                                exported_name = alias;
+                                j += 3;
+                            } else {
+                                j += 1;
+                            }
+                        } else {
+                            j += 1;
+                        }
+                        let end_line = end_line_of_tok_range(toks, i, end, start_line);
+                        items.push(ExportedItem {
+                            symbol: exported_name.to_string(),
+                            kind: "ts_reexport",
+                            start_line,
+                            end_line,
+                            is_function: false,
+                            state_hooks: 0,
+                        });
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = end;
+                continue;
+            }
+
+            // `export const enum Name`
+            if is_ident(toks, k, "const") && is_ident(toks, k + 1, "enum") {
+                k += 1;
+            }
+
+            if let Some(kw) = as_ident(toks, k) {
+                let matched_kind = match kw {
+                    "function" => Some(("ts_export_fn", true)),
+                    "class" => Some(("ts_export_class", false)),
+                    "const" | "let" | "var" => Some(("ts_export_const", false)),
+                    "type" => Some(("ts_export_type", false)),
+                    "interface" => Some(("ts_export_interface", false)),
+                    "enum" => Some(("ts_export_enum", false)),
+                    _ => None,
+                };
+                if let Some((kind_tag, mut is_fn)) = matched_kind {
+                    let sym_name = if let Some(id) = as_ident(toks, k + 1) {
+                        id.to_string()
+                    } else if is_default {
+                        "default".to_string()
+                    } else {
+                        String::new()
+                    };
+                    if !sym_name.is_empty() {
+                        let end = scan_stmt_end(toks, k + 1);
+                        if !is_fn {
+                            // Detect exported arrow component/function (`export const Foo = (...) => {`)
+                            for j in (k + 1)..end.min(k + 24) {
+                                if is_punct(toks, j, b'=') && is_punct(toks, j + 1, b'>') {
+                                    is_fn = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let end_line = end_line_of_tok_range(toks, i, end, start_line);
+                        let hooks = count_hooks_in_tokens(toks, i, end);
+                        items.push(ExportedItem {
+                            symbol: sym_name,
+                            kind: kind_tag,
+                            start_line,
+                            end_line,
+                            is_function: is_fn,
+                            state_hooks: hooks,
+                        });
+                    }
+                } else if is_default {
+                    let end = scan_stmt_end(toks, k);
+                    let end_line = end_line_of_tok_range(toks, i, end, start_line);
+                    items.push(ExportedItem {
+                        symbol: kw.to_string(),
+                        kind: "ts_export_default",
+                        start_line,
+                        end_line,
+                        is_function: false,
+                        state_hooks: count_hooks_in_tokens(toks, i, end),
+                    });
+                }
+            }
+        }
+
+        if is_punct(toks, i, b'{') {
+            brace_depth += 1;
+        } else if is_punct(toks, i, b'}') {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+
+    (items, total_functions, total_hooks)
+}
+
+fn scan_rust_exports(toks: &[StructToken<'_>]) -> (Vec<ExportedItem>, usize, usize) {
+    let n = toks.len();
+    let mut items = Vec::new();
+    let mut total_functions = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        if let Some(after_attr) = is_cfg_test_attr(toks, i) {
+            i = skip_rust_item(toks, after_attr);
+            continue;
+        }
+        if is_ident(toks, i, "fn") {
+            total_functions += 1;
+        }
+        if is_ident(toks, i, "pub") {
+            let start_line = toks[i].line;
+            let mut k = i + 1;
+            // Skip visibility restriction `pub(crate)` / `pub(super)` / `pub(in ...)`
+            if is_punct(toks, k, b'(') {
+                k = skip_balanced(toks, k, b'(', b')');
+            }
+            while matches!(as_ident(toks, k), Some("async" | "const" | "extern")) {
+                k += 1;
+                if matches!(toks.get(k).map(|t| &t.kind), Some(StructTokKind::Str(_))) {
+                    k += 1;
+                }
+            }
+            let kind_info = match as_ident(toks, k) {
+                Some("fn") => Some(("rust_pub_fn", true)),
+                Some("struct") => Some(("rust_pub_struct", false)),
+                Some("enum") => Some(("rust_pub_enum", false)),
+                Some("trait") => Some(("rust_pub_trait", false)),
+                Some("type") => Some(("rust_pub_type", false)),
+                Some("const") => Some(("rust_pub_const", false)),
+                Some("static") => Some(("rust_pub_static", false)),
+                Some("mod") => Some(("rust_pub_mod", false)),
+                _ => None,
+            };
+            if let Some((kind_tag, is_fn)) = kind_info {
+                if let Some(sym_name) = as_ident(toks, k + 1) {
+                    let end = skip_rust_item(toks, k + 1);
+                    let end_line = end_line_of_tok_range(toks, i, end, start_line);
+                    items.push(ExportedItem {
+                        symbol: sym_name.to_string(),
+                        kind: kind_tag,
+                        start_line,
+                        end_line,
+                        is_function: is_fn,
+                        state_hooks: 0,
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+
+    (items, total_functions, 0)
+}
+
+fn scan_swift_exports(toks: &[StructToken<'_>]) -> (Vec<ExportedItem>, usize, usize) {
+    let n = toks.len();
+    let mut items = Vec::new();
+    let mut total_functions = 0usize;
+    let total_hooks = count_hooks_in_tokens(toks, 0, n);
+    let mut i = 0usize;
+
+    while i < n {
+        if is_ident(toks, i, "func") {
+            total_functions += 1;
+        }
+        if matches!(as_ident(toks, i), Some("public" | "open")) {
+            let start_line = toks[i].line;
+            let mut k = i + 1;
+            while k < n {
+                if is_punct(toks, k, b'@') {
+                    k += 2;
+                    continue;
+                }
+                if matches!(
+                    as_ident(toks, k),
+                    Some(
+                        "final"
+                            | "indirect"
+                            | "static"
+                            | "override"
+                            | "mutating"
+                            | "nonisolated"
+                            | "async"
+                    )
+                ) {
+                    k += 1;
+                    continue;
+                }
+                if is_ident(toks, k, "class")
+                    && matches!(as_ident(toks, k + 1), Some("func" | "var" | "let"))
+                {
+                    k += 1;
+                    continue;
+                }
+                break;
+            }
+            let kind_info = match as_ident(toks, k) {
+                Some("func") => Some(("swift_pub_func", true)),
+                Some("class") => Some(("swift_pub_class", false)),
+                Some("struct") => Some(("swift_pub_struct", false)),
+                Some("enum") => Some(("swift_pub_enum", false)),
+                Some("protocol") => Some(("swift_pub_protocol", false)),
+                Some("actor") => Some(("swift_pub_actor", false)),
+                Some("typealias") => Some(("swift_pub_typealias", false)),
+                Some("var") | Some("let") => Some(("swift_pub_prop", false)),
+                _ => None,
+            };
+            if let Some((kind_tag, is_fn)) = kind_info {
+                if let Some(sym_name) = as_ident(toks, k + 1) {
+                    let end = scan_stmt_end(toks, k + 1);
+                    let end_line = end_line_of_tok_range(toks, i, end, start_line);
+                    let hooks = count_hooks_in_tokens(toks, i, end);
+                    items.push(ExportedItem {
+                        symbol: sym_name.to_string(),
+                        kind: kind_tag,
+                        start_line,
+                        end_line,
+                        is_function: is_fn,
+                        state_hooks: hooks,
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+
+    (items, total_functions, total_hooks)
+}
+
+fn scan_go_exports(toks: &[StructToken<'_>]) -> (Vec<ExportedItem>, usize, usize) {
+    let n = toks.len();
+    let mut items = Vec::new();
+    let mut total_functions = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        if is_ident(toks, i, "func") {
+            total_functions += 1;
+        }
+        if brace_depth == 0 {
+            if is_ident(toks, i, "func") {
+                let start_line = toks[i].line;
+                let mut k = i + 1;
+                if is_punct(toks, k, b'(') {
+                    k = skip_balanced(toks, k, b'(', b')');
+                }
+                if let Some(name) = as_ident(toks, k) {
+                    if name.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                        let end = scan_stmt_end(toks, k + 1);
+                        let end_line = end_line_of_tok_range(toks, i, end, start_line);
+                        items.push(ExportedItem {
+                            symbol: name.to_string(),
+                            kind: "go_export_func",
+                            start_line,
+                            end_line,
+                            is_function: true,
+                            state_hooks: 0,
+                        });
+                    }
+                }
+            } else if matches!(as_ident(toks, i), Some("type" | "var" | "const")) {
+                let kw = as_ident(toks, i).unwrap();
+                let start_line = toks[i].line;
+                let kind_tag = match kw {
+                    "type" => "go_export_type",
+                    "const" => "go_export_const",
+                    _ => "go_export_var",
+                };
+                if is_punct(toks, i + 1, b'(') {
+                    let end = skip_balanced(toks, i + 1, b'(', b')');
+                    let mut last_line = 0usize;
+                    for j in (i + 2)..end.saturating_sub(1) {
+                        if toks[j].line != last_line {
+                            last_line = toks[j].line;
+                            if let Some(name) = as_ident(toks, j) {
+                                if name.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                                    items.push(ExportedItem {
+                                        symbol: name.to_string(),
+                                        kind: kind_tag,
+                                        start_line: toks[j].line,
+                                        end_line: toks[j].line,
+                                        is_function: false,
+                                        state_hooks: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(name) = as_ident(toks, i + 1) {
+                    if name.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                        let end = scan_stmt_end(toks, i + 2);
+                        let end_line = end_line_of_tok_range(toks, i, end, start_line);
+                        items.push(ExportedItem {
+                            symbol: name.to_string(),
+                            kind: kind_tag,
+                            start_line,
+                            end_line,
+                            is_function: false,
+                            state_hooks: 0,
+                        });
+                    }
+                }
+            }
+        }
+        if is_punct(toks, i, b'{') {
+            brace_depth += 1;
+        } else if is_punct(toks, i, b'}') {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+
+    (items, total_functions, 0)
+}
+
+fn scan_python_exports(src: &str) -> (Vec<ExportedItem>, usize, usize) {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut items = Vec::new();
+    let mut total_functions = 0usize;
+    let mut in_triple: Option<&str> = None;
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if let Some(delim) = in_triple {
+            if trimmed.contains(delim) {
+                in_triple = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("\"\"\"") {
+            if !rest.contains("\"\"\"") {
+                in_triple = Some("\"\"\"");
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("'''") {
+            if !rest.contains("'''") {
+                in_triple = Some("'''");
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+            total_functions += 1;
+        }
+
+        // Top-level (zero leading indentation) public `def` / `async def` / `class`
+        if raw.starts_with(' ') || raw.starts_with('\t') {
+            continue;
+        }
+        let decl = if let Some(rest) = raw.strip_prefix("async def ") {
+            Some(("py_export_fn", true, rest))
+        } else if let Some(rest) = raw.strip_prefix("def ") {
+            Some(("py_export_fn", true, rest))
+        } else {
+            raw.strip_prefix("class ")
+                .map(|rest| ("py_export_class", false, rest))
+        };
+        if let Some((kind_tag, is_fn, rest)) = decl {
+            let sym_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let sym = &rest[..sym_end];
+            if !sym.is_empty() && !sym.starts_with('_') {
+                let start_line = idx + 1;
+                let mut end_line = start_line;
+                for (j, next_line) in lines.iter().enumerate().skip(idx + 1) {
+                    let nt = next_line.trim();
+                    if nt.is_empty() || nt.starts_with('#') {
+                        continue;
+                    }
+                    if next_line.starts_with(' ') || next_line.starts_with('\t') {
+                        end_line = j + 1;
+                    } else {
+                        break;
+                    }
+                }
+                items.push(ExportedItem {
+                    symbol: sym.to_string(),
+                    kind: kind_tag,
+                    start_line,
+                    end_line,
+                    is_function: is_fn,
+                    state_hooks: 0,
+                });
+            }
+        }
+    }
+
+    (items, total_functions, 0)
+}
+
+fn scan_generic_file(path: &Path, text: &str) -> (Vec<ExportedItem>, EntityMetrics) {
+    let total_lines = if text.is_empty() {
+        0
+    } else {
+        text.lines().count()
+    };
+    let lang = GenericLang::from_path(path);
+    let (items, total_functions, total_hooks) = match lang {
+        GenericLang::TsJs => {
+            let toks = lexer::lex_structural(text, LangStyle::CStyle);
+            scan_ts_js_exports(&toks)
+        }
+        GenericLang::Rust => {
+            let toks = lexer::lex_structural(text, LangStyle::RustSwift);
+            scan_rust_exports(&toks)
+        }
+        GenericLang::Swift => {
+            let toks = lexer::lex_structural(text, LangStyle::RustSwift);
+            scan_swift_exports(&toks)
+        }
+        GenericLang::Go => {
+            let toks = lexer::lex_structural(text, LangStyle::CStyle);
+            scan_go_exports(&toks)
+        }
+        GenericLang::Python => scan_python_exports(text),
+        GenericLang::Other => (Vec::new(), 0, 0),
+    };
+    let metrics = EntityMetrics {
+        lines: total_lines,
+        exports: items.len(),
+        functions: total_functions,
+        state_hooks: total_hooks,
+    };
+    (items, metrics)
+}
+
+pub fn compute_file_metrics(path: &Path, text: &str) -> EntityMetrics {
+    let _ = is_state_hook_ident;
+    scan_generic_file(path, text).1
+}
+
+pub fn extract_exported_symbols_file(
+    rel: &str,
+    path: &Path,
+    text: &str,
+    pattern: Option<&Pattern>,
+    out: &mut BTreeMap<EntityKey, EntitySig>,
+) {
+    let (items, file_metrics) = scan_generic_file(path, text);
+    for item in items {
+        if let Some(pat) = pattern {
+            if !pat.is_match(&item.symbol) {
+                continue;
+            }
+        }
+        let span_lines = item.end_line.saturating_sub(item.start_line) + 1;
+        out.insert(
+            EntityKey {
+                rel_path: rel.to_string(),
+                symbol: item.symbol,
+            },
+            EntitySig::with_metrics(
+                item.kind,
+                item.start_line,
+                EntityMetrics {
+                    lines: span_lines,
+                    exports: file_metrics.exports,
+                    functions: usize::from(item.is_function),
+                    state_hooks: item.state_hooks,
+                },
+            ),
+        );
+    }
+}
+
+/// Strip comments while preserving exact 1-based line structure and string literals,
+/// so structural `pattern_matches` (e.g. routes, tool registrations) match real code
+/// and ignore commented-out declarations.
+fn strip_comments_preserving_lines(src: &str, style: LangStyle) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+
+    while i < n {
+        let c = b[i];
+        // Line comments
+        if style == LangStyle::Hash && c == b'#' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(style, LangStyle::CStyle | LangStyle::RustSwift)
+            && c == b'/'
+            && i + 1 < n
+            && b[i + 1] == b'/'
+        {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if style == LangStyle::SqlLean && c == b'-' && i + 1 < n && b[i + 1] == b'-' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comments
+        if matches!(
+            style,
+            LangStyle::CStyle | LangStyle::RustSwift | LangStyle::SqlLean
+        ) && c == b'/'
+            && i + 1 < n
+            && b[i + 1] == b'*'
+        {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if b[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if style == LangStyle::RustSwift
+                    && b[i] == b'/'
+                    && i + 1 < n
+                    && b[i + 1] == b'*'
+                {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Quoted strings (copied verbatim so patterns like `router.get("/api")` match)
+        if c == b'"' || (style == LangStyle::CStyle && c == b'`') || c == b'\'' {
+            if c == b'\'' && style == LangStyle::RustSwift {
+                let is_char_lit =
+                    (i + 1 < n && b[i + 1] == b'\\') || (i + 2 < n && b[i + 2] == b'\'');
+                if !is_char_lit {
+                    out.push('\'');
+                    i += 1;
+                    continue;
+                }
+            }
+            let q = c;
+            let start = i;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn extract_pattern_matches_file(
+    rel: &str,
+    path: &Path,
+    text: &str,
+    pattern: &Pattern,
+    out: &mut BTreeMap<EntityKey, EntitySig>,
+) {
+    let style = LangStyle::from_path(path);
+    let cleaned = strip_comments_preserving_lines(text, style);
+    let file_metrics = compute_file_metrics(path, text);
+
+    for (idx, line) in cleaned.lines().enumerate() {
+        if let Some((start, end)) = pattern.find(line) {
+            let lineno = idx + 1;
+            let matched = line[start..end].trim();
+            let mut compact = String::with_capacity(matched.len().min(64));
+            let mut prev_ws = false;
+            for ch in matched.chars() {
+                if ch.is_whitespace() {
+                    if !prev_ws {
+                        compact.push(' ');
+                        prev_ws = true;
+                    }
+                } else {
+                    compact.push(ch);
+                    prev_ws = false;
+                }
+                if compact.len() >= 64 {
+                    break;
+                }
+            }
+            let symbol = if compact.is_empty() {
+                format!("match@L{lineno}")
+            } else {
+                format!("{compact}@L{lineno}")
+            };
+            out.insert(
+                EntityKey {
+                    rel_path: rel.to_string(),
+                    symbol,
+                },
+                EntitySig::with_metrics("pattern_match", lineno, file_metrics),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3487,7 +4353,7 @@ mod tests {
                 rel_path: "src/lease.rs".into(),
                 symbol: "LeaseState".into(),
             }]
-            .variants,
+                .variants,
             vec!["Idle", "Acquired", "Revoked"]
         );
         assert!(out.contains_key(&EntityKey {
@@ -3528,7 +4394,7 @@ export function Panel() {
                 rel_path: "ui/panel.tsx".into(),
                 symbol: "JobStatus".into(),
             }]
-            .variants,
+                .variants,
             vec!["queued", "running", "done"]
         );
         assert_eq!(
@@ -3536,7 +4402,7 @@ export function Panel() {
                 rel_path: "ui/panel.tsx".into(),
                 symbol: "Mode".into(),
             }]
-            .variants,
+                .variants,
             vec!["Fast", "Safe"]
         );
         assert_eq!(
@@ -3544,7 +4410,7 @@ export function Panel() {
                 rel_path: "ui/panel.tsx".into(),
                 symbol: "Panel.tab".into(),
             }]
-            .variants,
+                .variants,
             vec!["chat", "files"]
         );
         assert_eq!(
@@ -3552,7 +4418,7 @@ export function Panel() {
                 rel_path: "ui/panel.tsx".into(),
                 symbol: "Panel::coupled_booleans".into(),
             }]
-            .variants,
+                .variants,
             vec!["a", "b", "c", "d", "e"]
         );
         assert!(!out.keys().any(|k| k.symbol == "FakeUnion"));
@@ -3575,7 +4441,7 @@ public enum VoiceState: Equatable {
                 rel_path: "ios/Voice.swift".into(),
                 symbol: "VoiceState".into(),
             }]
-            .variants,
+                .variants,
             vec!["idle", "listening", "transcribing", "failed"]
         );
 
@@ -3590,13 +4456,18 @@ const q1 = `UPDATE runs SET phase = 'init' WHERE id = ?`;
 const q2 = `UPDATE runs SET phase = 'settled' WHERE id = ?`;
 "#;
         let mut sql_out = BTreeMap::new();
-        extract_sql_file("cloud/db.ts", Path::new("cloud/db.ts"), ts_sql, &mut sql_out);
+        extract_sql_file(
+            "cloud/db.ts",
+            Path::new("cloud/db.ts"),
+            ts_sql,
+            &mut sql_out,
+        );
         assert_eq!(
             sql_out[&EntityKey {
                 rel_path: "cloud/db.ts".into(),
                 symbol: "sql_check.status".into(),
             }]
-            .variants,
+                .variants,
             vec!["queued", "running", "failed"]
         );
         assert_eq!(
@@ -3604,8 +4475,200 @@ const q2 = `UPDATE runs SET phase = 'settled' WHERE id = ?`;
                 rel_path: "cloud/db.ts".into(),
                 symbol: "runs.phase".into(),
             }]
-            .variants,
+                .variants,
             vec!["init", "settled"]
         );
+    }
+
+    #[test]
+    fn extracts_files_with_per_file_metrics_across_languages() {
+        let ts = r#"
+// export function CommentedOut() {}
+export function AlphaCard() {
+  const [open, setOpen] = useState(false);
+  return open;
+}
+export const helper = (x: number) => x + 1;
+export { AlphaCard as PrimaryCard };
+"#;
+        let rs = r#"
+pub struct Engine { x: usize }
+pub fn run(e: &Engine) -> usize { e.x }
+fn private_helper() {}
+#[cfg(test)]
+mod tests {
+    pub fn test_only_fn() {}
+}
+"#;
+        let swift = r#"
+public struct StatusView {
+    @State var visible = true
+    public func render() {}
+}
+"#;
+        let py = r#"
+# def commented_fn(): pass
+def compute_rollup(items):
+    return len(items)
+
+def _private_helper():
+    return 0
+
+class ReportBuilder:
+    def build(self):
+        return {}
+"#;
+        let go = r#"
+package service
+
+type Server struct{}
+func NewServer() *Server { return &Server{} }
+func (s *Server) Handle() {}
+func internalHelper() {}
+"#;
+
+        let m_ts = compute_file_metrics(Path::new("ui/alpha.tsx"), ts);
+        assert_eq!(m_ts.exports, 3);
+        assert_eq!(m_ts.functions, 2);
+        assert_eq!(m_ts.state_hooks, 1);
+        assert!(m_ts.lines >= 7);
+
+        let m_rs = compute_file_metrics(Path::new("src/engine.rs"), rs);
+        assert_eq!(m_rs.exports, 2); // Engine + run (test_only_fn ignored!)
+        assert_eq!(m_rs.functions, 2); // run + private_helper
+
+        let m_sw = compute_file_metrics(Path::new("ios/StatusView.swift"), swift);
+        assert_eq!(m_sw.exports, 2); // StatusView + render
+        assert_eq!(m_sw.functions, 1);
+        assert_eq!(m_sw.state_hooks, 1);
+
+        let m_py = compute_file_metrics(Path::new("py/rollup.py"), py);
+        assert_eq!(m_py.exports, 2); // compute_rollup + ReportBuilder
+        assert_eq!(m_py.functions, 3);
+
+        let m_go = compute_file_metrics(Path::new("go/server.go"), go);
+        assert_eq!(m_go.exports, 3); // Server + NewServer + Handle
+        assert_eq!(m_go.functions, 3);
+    }
+
+    #[test]
+    fn extracts_exported_symbols_across_six_languages_with_optional_matching() {
+        let mut all = BTreeMap::new();
+        extract_exported_symbols_file(
+            "ui/rollup.ts",
+            Path::new("ui/rollup.ts"),
+            "export function computeRollup() {\n  return 1;\n}\nexport const otherVal = 2;\n",
+            None,
+            &mut all,
+        );
+        extract_exported_symbols_file(
+            "src/rollup.rs",
+            Path::new("src/rollup.rs"),
+            "pub fn build_rollup() -> i32 { 1 }\npub struct Config;\n",
+            None,
+            &mut all,
+        );
+        extract_exported_symbols_file(
+            "ios/Rollup.swift",
+            Path::new("ios/Rollup.swift"),
+            "public final class RollupCalculator {}\n",
+            None,
+            &mut all,
+        );
+        extract_exported_symbols_file(
+            "py/rollup.py",
+            Path::new("py/rollup.py"),
+            "def aggregate_rollup(xs):\n    return sum(xs)\ndef _ignored():\n    pass\n",
+            None,
+            &mut all,
+        );
+        extract_exported_symbols_file(
+            "go/rollup.go",
+            Path::new("go/rollup.go"),
+            "package r\nfunc ComputeRollup() int { return 1 }\nfunc localOnly() {}\n",
+            None,
+            &mut all,
+        );
+        assert_eq!(all.len(), 7);
+
+        let pat = Pattern::compile("(Rollup|rollup)").unwrap();
+        let mut filtered = BTreeMap::new();
+        extract_exported_symbols_file(
+            "ui/rollup.ts",
+            Path::new("ui/rollup.ts"),
+            "export function computeRollup() {\n  return 1;\n}\nexport const otherVal = 2;\n",
+            Some(&pat),
+            &mut filtered,
+        );
+        assert_eq!(filtered.len(), 1);
+        let sig = &filtered[&EntityKey {
+            rel_path: "ui/rollup.ts".into(),
+            symbol: "computeRollup".into(),
+        }];
+        let m = sig.metrics.unwrap();
+        assert_eq!(m.lines, 3);
+        assert_eq!(m.exports, 2); // enclosing file has 2 exports
+    }
+
+    #[test]
+    fn extracts_pattern_matches_for_routes_and_tools_ignoring_comments() {
+        let src = r#"
+// router.get("/commented-out", noop);
+/*
+ * router.post("/also-commented", noop);
+ */
+router.get("/api/users", listUsers);
+router.post("/api/orders", createOrder);
+"#;
+        let pat = Pattern::compile(r#"router\.(get|post)\("[^"]+""#).unwrap();
+        let mut out = BTreeMap::new();
+        extract_pattern_matches_file(
+            "api/routes.ts",
+            Path::new("api/routes.ts"),
+            src,
+            &pat,
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        let keys: Vec<String> = out.keys().map(|k| k.canonical_id()).collect();
+        assert!(keys
+            .iter()
+            .any(|k| k.contains("/api/users") && k.contains("@L6")));
+        assert!(keys
+            .iter()
+            .any(|k| k.contains("/api/orders") && k.contains("@L7")));
+    }
+
+    #[test]
+    fn extract_universe_with_options_enforces_non_vacuity_unless_allow_empty() {
+        let root = Path::new("/tmp");
+        let p = PathBuf::from("/tmp/src/a.ts");
+        let mut bytes = BTreeMap::new();
+        bytes.insert(p.clone(), b"const x = 1;\n".to_vec());
+        let pat = Pattern::compile("NoSuchSymbol").unwrap();
+
+        let err = extract_universe_with_options(
+            "syms",
+            ExtractorKind::ExportedSymbols,
+            Some(&pat),
+            false,
+            std::slice::from_ref(&p),
+            &bytes,
+            root,
+        )
+        .unwrap_err();
+        assert!(err.contains("vacuous"), "{err}");
+
+        let ok = extract_universe_with_options(
+            "syms",
+            ExtractorKind::ExportedSymbols,
+            Some(&pat),
+            true,
+            &[p],
+            &bytes,
+            root,
+        )
+        .unwrap();
+        assert!(ok.entities.is_empty());
     }
 }

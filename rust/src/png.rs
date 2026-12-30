@@ -19,7 +19,8 @@ pub struct RgbImage {
 
 impl RgbImage {
     pub fn load_png(path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(path).map_err(|e| format!("cannot read PNG {}: {e}", path.display()))?;
+        let bytes =
+            fs::read(path).map_err(|e| format!("cannot read PNG {}: {e}", path.display()))?;
         decode_png(&bytes).map_err(|e| format!("PNG {}: {e}", path.display()))
     }
 
@@ -41,7 +42,11 @@ impl RgbImage {
                 max_v = y;
             }
         }
-        let mean = if px_count > 0 { sum / px_count as f64 } else { 0.0 };
+        let mean = if px_count > 0 {
+            sum / px_count as f64
+        } else {
+            0.0
+        };
         (mean, min_v, max_v)
     }
 
@@ -81,7 +86,8 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
     let mut idat = Vec::new();
 
     while pos + 12 <= data.len() {
-        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let ctype = &data[pos + 4..pos + 8];
         pos += 8;
         if pos + len + 4 > data.len() {
@@ -125,11 +131,16 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
     if !saw_ihdr || !saw_iend || width == 0 || height == 0 {
         return Err("missing IHDR/IEND or zero dimensions".into());
     }
-    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || (width as usize) * (height as usize) > MAX_RAW_PIXELS {
+    if width > MAX_IMAGE_DIM
+        || height > MAX_IMAGE_DIM
+        || (width as usize) * (height as usize) > MAX_RAW_PIXELS
+    {
         return Err(format!("PNG dimensions exceed limit ({width}x{height})"));
     }
     if bit_depth != 8 {
-        return Err(format!("unsupported PNG bit depth {bit_depth} (only 8-bit supported)"));
+        return Err(format!(
+            "unsupported PNG bit depth {bit_depth} (only 8-bit supported)"
+        ));
     }
     if interlace != 0 {
         return Err("interlaced Adam7 PNGs are not supported".into());
@@ -147,7 +158,11 @@ pub fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
     let stride = (width as usize) * bpp;
     let expected = (height as usize) * (stride + 1);
     if raw.len() < expected {
-        return Err(format!("decompressed IDAT too short ({} < {})", raw.len(), expected));
+        return Err(format!(
+            "decompressed IDAT too short ({} < {})",
+            raw.len(),
+            expected
+        ));
     }
 
     let mut prev = vec![0u8; stride];
@@ -393,8 +408,8 @@ fn reverse_bits(mut v: u32, bits: usize) -> u32 {
 }
 
 const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LEN_EXTRA: [u32; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -606,7 +621,9 @@ mod tests {
         let (mean_b, min_b, max_b) = black.luma_stats();
         let (mean_w, min_w, max_w) = white.luma_stats();
         assert!((mean_b - 0.0).abs() < 1e-9 && min_b == 0.0 && max_b == 0.0);
-        assert!((mean_w - 1.0).abs() < 1e-9 && (min_w - 1.0).abs() < 1e-9 && (max_w - 1.0).abs() < 1e-9);
+        assert!(
+            (mean_w - 1.0).abs() < 1e-9 && (min_w - 1.0).abs() < 1e-9 && (max_w - 1.0).abs() < 1e-9
+        );
         assert!((black.pixel_rmse(&white).unwrap() - 1.0).abs() < 1e-9);
         assert!((black.pixel_rmse(&black).unwrap() - 0.0).abs() < 1e-9);
     }

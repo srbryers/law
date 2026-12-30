@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use crate::arm64::{bv, condition, extend, extract, extract_function, instructions, neg, ConstRange, RET};
+use crate::arm64::{
+    bv, condition, extend, extract, extract_function, instructions, neg, ConstRange, RET,
+};
 use crate::contract::{parse_z3_info_version, run_z3};
 use crate::json::{self, Json};
 use crate::sha256::sha256_hex;
@@ -125,7 +127,9 @@ impl ScheduleContract {
     }
 
     pub fn replay(&self, doc: &Json) -> Result<usize, String> {
-        let rows = doc.as_arr().ok_or_else(|| "schedule observations".to_string())?;
+        let rows = doc
+            .as_arr()
+            .ok_or_else(|| "schedule observations".to_string())?;
         if rows.len() < 6 || rows.len() > 256 {
             return Err("schedule observations".into());
         }
@@ -139,8 +143,12 @@ impl ScheduleContract {
             {
                 return Err("schedule trace".into());
             }
-            let inputs = obj["inputs"].as_arr().ok_or_else(|| "schedule trace".to_string())?;
-            let after = obj["after"].as_arr().ok_or_else(|| "schedule trace".to_string())?;
+            let inputs = obj["inputs"]
+                .as_arr()
+                .ok_or_else(|| "schedule trace".to_string())?;
+            let after = obj["after"]
+                .as_arr()
+                .ok_or_else(|| "schedule trace".to_string())?;
             if inputs.len() != 1 || after.len() != self.ms.len() {
                 return Err("schedule trace".into());
             }
@@ -181,7 +189,11 @@ fn prove_schedule(
     image: &[u8],
     constants: &[ConstRange],
 ) -> Result<(Option<String>, usize, Vec<usize>, String), String> {
-    let ok_expr = format!("(and (bvsge at {}) (bvsle at {}))", bv(0, 64), bv(law.last as u64, 64));
+    let ok_expr = format!(
+        "(and (bvsge at {}) (bvsle at {}))",
+        bv(0, 64),
+        bv(law.last as u64, 64)
+    );
     let mut init_x = crate::json::Regs::new();
     init_x.insert(0u32, "at".to_string());
 
@@ -196,7 +208,15 @@ fn prove_schedule(
         String,
     );
 
-    let mut todo: Vec<State> = vec![(0, init_x, crate::json::Regs::new(), crate::json::Regs::new(), None, crate::json::SmallMap::new(), "true".into())];
+    let mut todo: Vec<State> = vec![(
+        0,
+        init_x,
+        crate::json::Regs::new(),
+        crate::json::Regs::new(),
+        None,
+        crate::json::SmallMap::new(),
+        "true".into(),
+    )];
     let mut visited = BTreeSet::new();
     let mut reads = BTreeSet::new();
     let mut exits: Vec<(String, String, crate::json::SmallMap<usize, String>)> = Vec::new();
@@ -221,7 +241,10 @@ fn prove_schedule(
         let op_c0 = w & 0xFFC0_0000;
 
         if w == RET {
-            let ret = x.get(&0).cloned().ok_or_else(|| "missing return x0".to_string())?;
+            let ret = x
+                .get(&0)
+                .cloned()
+                .ok_or_else(|| "missing return x0".to_string())?;
             exits.push((g, ret, stores));
             continue;
         }
@@ -235,8 +258,14 @@ fn prove_schedule(
             let op = (w >> 29) & 3;
             let mut val = bv(if op == 0 { !imm } else { imm }, 64);
             if op == 3 {
-                let prev = x.get(&rd).cloned().ok_or_else(|| "undefined movk reg".to_string())?;
-                val = format!("(bvor {val} (bvand {prev} {}))", bv(!(65535u64 << shift), 64));
+                let prev = x
+                    .get(&rd)
+                    .cloned()
+                    .ok_or_else(|| "undefined movk reg".to_string())?;
+                val = format!(
+                    "(bvor {val} (bvand {prev} {}))",
+                    bv(!(65535u64 << shift), 64)
+                );
             }
             if width == 32 {
                 val = extend(&extract(&val, 31, 0), 32, false);
@@ -247,8 +276,14 @@ fn prove_schedule(
             pages.remove(&rd);
             x.insert(rd, bind(val, "(_ BitVec 64)"));
         } else if (w & 0xFFE0_FC1F) == 0xEB00_001F {
-            let a = x.get(&rn).cloned().ok_or_else(|| "undefined cmp rn".to_string())?;
-            let b = x.get(&rm).cloned().ok_or_else(|| "undefined cmp rm".to_string())?;
+            let a = x
+                .get(&rn)
+                .cloned()
+                .ok_or_else(|| "undefined cmp rn".to_string())?;
+            let b = x
+                .get(&rm)
+                .cloned()
+                .ok_or_else(|| "undefined cmp rm".to_string())?;
             let nf = calc_flags(&a, &b, true);
             f = Some((
                 bind(nf.0, "Bool"),
@@ -278,7 +313,10 @@ fn prove_schedule(
             if rd >= 8 && rd < 16 {
                 return Err("saved vector".into());
             }
-            let a = x.get(&rn).cloned().ok_or_else(|| "undefined dup rn".to_string())?;
+            let a = x
+                .get(&rn)
+                .cloned()
+                .ok_or_else(|| "undefined dup rn".to_string())?;
             q.insert(rd, (a.clone(), a));
         } else if (w & 0x9F00_0000) == 0x9000_0000 {
             // ADRP
@@ -291,7 +329,9 @@ fn prove_schedule(
             pages.insert(rd, page);
         } else if op_c0 == 0x3DC0_0000 || (w & 0xFF00_0000) == 0x9C00_0000 {
             let pos = if (w >> 24) == 0x3D {
-                let base_p = *pages.get(&rn).ok_or_else(|| "undefined page reg".to_string())?;
+                let base_p = *pages
+                    .get(&rn)
+                    .ok_or_else(|| "undefined page reg".to_string())?;
                 base_p + 16 * (((w >> 10) & 4095) as i64)
             } else {
                 (offset as i64) + 4 * ((pc as i64) + sign_ext_bits((w >> 5) & 524287, 19))
@@ -300,14 +340,20 @@ fn prove_schedule(
                 return Err("literal bounds".into());
             }
             let p = pos as usize;
-            if constants.len() != 1 || p < constants[0].lo || p + 16 > constants[0].hi || p % 16 != 0 {
+            if constants.len() != 1
+                || p < constants[0].lo
+                || p + 16 > constants[0].hi
+                || p % 16 != 0
+            {
                 return Err("literal bounds".into());
             }
             if rd >= 8 && rd < 16 {
                 return Err("saved vector".into());
             }
             reads.insert(p);
-            let b = image.get(p..p + 16).ok_or_else(|| "literal bounds".to_string())?;
+            let b = image
+                .get(p..p + 16)
+                .ok_or_else(|| "literal bounds".to_string())?;
             let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
             let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
             q.insert(rd, (bv(lo, 64), bv(hi, 64)));
@@ -316,8 +362,14 @@ fn prove_schedule(
             if rd >= 8 && rd < 16 {
                 return Err("saved vector".into());
             }
-            let (a0, a1) = q.get(&rn).cloned().ok_or_else(|| "undefined vec rn".to_string())?;
-            let (b0, b1) = q.get(&rm).cloned().ok_or_else(|| "undefined vec rm".to_string())?;
+            let (a0, a1) = q
+                .get(&rn)
+                .cloned()
+                .ok_or_else(|| "undefined vec rn".to_string())?;
+            let (b0, b1) = q
+                .get(&rm)
+                .cloned()
+                .ok_or_else(|| "undefined vec rm".to_string())?;
             let s0 = bind(crate::json::s2("bvadd", &a0, &b0), "(_ BitVec 64)");
             let s1 = bind(crate::json::s2("bvadd", &a1, &b1), "(_ BitVec 64)");
             q.insert(rd, (s0, s1));
@@ -325,16 +377,28 @@ fn prove_schedule(
             if rd != 0 && !(2..=17).contains(&rd) {
                 return Err("invalid scalar write".into());
             }
-            let a = x.get(&rn).cloned().ok_or_else(|| "undefined add rn".to_string())?;
-            let b = x.get(&rm).cloned().ok_or_else(|| "undefined add rm".to_string())?;
+            let a = x
+                .get(&rn)
+                .cloned()
+                .ok_or_else(|| "undefined add rn".to_string())?;
+            let b = x
+                .get(&rm)
+                .cloned()
+                .ok_or_else(|| "undefined add rm".to_string())?;
             pages.remove(&rd);
             x.insert(rd, bind(crate::json::s2("bvadd", &a, &b), "(_ BitVec 64)"));
         } else if op_c0 == 0xAD00_0000 {
             // STP Qt1, Qt2, [Xn, #imm]
             let slot = 2 * sign_ext_bits((w >> 15) & 127, 7);
             let rt2 = (w >> 10) & 31;
-            let (a0, a1) = q.get(&rd).cloned().ok_or_else(|| "undefined stp q1".to_string())?;
-            let (b0, b1) = q.get(&rt2).cloned().ok_or_else(|| "undefined stp q2".to_string())?;
+            let (a0, a1) = q
+                .get(&rd)
+                .cloned()
+                .ok_or_else(|| "undefined stp q1".to_string())?;
+            let (b0, b1) = q
+                .get(&rt2)
+                .cloned()
+                .ok_or_else(|| "undefined stp q2".to_string())?;
             let vals = [a0, a1, b0, b1];
             if rn != 1 || slot < 0 || (slot as usize) + vals.len() > law.ms.len() {
                 return Err("output bounds".into());
@@ -355,7 +419,10 @@ fn prove_schedule(
             if stores.contains_key(&slot) {
                 return Err("duplicate store".into());
             }
-            let v = x.get(&rd).cloned().ok_or_else(|| "undefined str reg".to_string())?;
+            let v = x
+                .get(&rd)
+                .cloned()
+                .ok_or_else(|| "undefined str reg".to_string())?;
             stores.insert(slot, v);
         } else {
             return Err(format!("unsupported schedule word {w:08x}"));
@@ -370,7 +437,11 @@ fn prove_schedule(
     let mut goals: Vec<(String, String, String)> = Vec::new();
     let all_g = format!(
         "(or {})",
-        exits.iter().map(|(g, _, _)| g.as_str()).collect::<Vec<_>>().join(" ")
+        exits
+            .iter()
+            .map(|(g, _, _)| g.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     goals.push(("all exits".into(), "true".into(), all_g));
 
@@ -404,8 +475,16 @@ fn prove_schedule(
                         extend("at", 1, true)
                     ),
                 ));
-                let prev = if i > 0 { writes[&(i - 1)].as_str() } else { "at" };
-                goals.push(("order".into(), g.clone(), format!("(bvsgt {} {prev})", writes[&i])));
+                let prev = if i > 0 {
+                    writes[&(i - 1)].as_str()
+                } else {
+                    "at"
+                };
+                goals.push((
+                    "order".into(),
+                    g.clone(),
+                    format!("(bvsgt {} {prev})", writes[&i]),
+                ));
             }
         }
     }
@@ -416,10 +495,16 @@ fn prove_schedule(
         q_str.push('\n');
     }
     for (_, g, goal) in &goals {
-        q_str.push_str(&format!("(push)\n(assert (and {g} (not {goal})))\n(check-sat)\n(pop)\n"));
+        q_str.push_str(&format!(
+            "(push)\n(assert (and {g} (not {goal})))\n(check-sat)\n(pop)\n"
+        ));
     }
     let lines = run_z3(&q_str)?;
-    let ver = parse_z3_info_version(lines.first().ok_or_else(|| "missing z3 version".to_string())?);
+    let ver = parse_z3_info_version(
+        lines
+            .first()
+            .ok_or_else(|| "missing z3 version".to_string())?,
+    );
     let answers = &lines[1..];
     if answers.len() != goals.len() {
         return Err("incomplete schedule solver response".into());
@@ -434,9 +519,16 @@ fn prove_schedule(
                     wq.push_str(d);
                     wq.push('\n');
                 }
-                wq.push_str(&format!("(assert (and {g} (not {goal})))\n(check-sat)\n(get-value (at))\n"));
+                wq.push_str(&format!(
+                    "(assert (and {g} (not {goal})))\n(check-sat)\n(get-value (at))\n"
+                ));
                 let wout = run_z3(&wq).unwrap_or_default().join(" ");
-                return Ok((Some(format!("{label}: {wout}")), exits.len(), reads.into_iter().collect(), ver));
+                return Ok((
+                    Some(format!("{label}: {wout}")),
+                    exits.len(),
+                    reads.into_iter().collect(),
+                    ver,
+                ));
             }
             other => return Err(format!("inconclusive schedule proof ({label}): {other}")),
         }
@@ -445,16 +537,21 @@ fn prove_schedule(
 }
 
 pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result<Json, String> {
-    let raw_spec = fs::read(spec_path).map_err(|e| format!("cannot read {}: {e}", spec_path.display()))?;
-    let source = std::str::from_utf8(&raw_spec).map_err(|_| "invalid UTF-8 in law file".to_string())?;
+    let raw_spec =
+        fs::read(spec_path).map_err(|e| format!("cannot read {}: {e}", spec_path.display()))?;
+    let source =
+        std::str::from_utf8(&raw_spec).map_err(|_| "invalid UTF-8 in law file".to_string())?;
     let law = ScheduleContract::parse(source)?;
 
-    let raw_trace = fs::read(trace_path).map_err(|e| format!("cannot read trace {}: {e}", trace_path.display()))?;
-    let trace_str = std::str::from_utf8(&raw_trace).map_err(|_| "invalid UTF-8 in trace".to_string())?;
+    let raw_trace = fs::read(trace_path)
+        .map_err(|e| format!("cannot read trace {}: {e}", trace_path.display()))?;
+    let trace_str =
+        std::str::from_utf8(&raw_trace).map_err(|_| "invalid UTF-8 in trace".to_string())?;
     let trace_doc = json::parse_strict(trace_str)?;
     let rows = law.replay(&trace_doc)?;
 
-    let image = fs::read(binary_path).map_err(|e| format!("cannot read binary {}: {e}", binary_path.display()))?;
+    let image = fs::read(binary_path)
+        .map_err(|e| format!("cannot read binary {}: {e}", binary_path.display()))?;
     let (off, body, constants) = extract_function(&image, &law.machine, true, 256)?;
     let words = instructions(&body)?;
     let (err, count, reads, solver_ver) = prove_schedule(&law, &words, off, &image, &constants)?;
@@ -484,18 +581,32 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
         Ok(_) => return Err("wrong destination accepted".into()),
     };
 
-    let exe_bytes = std::env::current_exe().and_then(fs::read).unwrap_or_default();
+    let exe_bytes = std::env::current_exe()
+        .and_then(fs::read)
+        .unwrap_or_default();
     let exe_hash = sha256_hex(&exe_bytes);
 
     let mut mut_obj = BTreeMap::new();
-    mut_obj.insert("after".into(), Json::Str(format!("{:08x}", bad_b[branch_idx])));
-    mut_obj.insert("before".into(), Json::Str(format!("{:08x}", words[branch_idx])));
+    mut_obj.insert(
+        "after".into(),
+        Json::Str(format!("{:08x}", bad_b[branch_idx])),
+    );
+    mut_obj.insert(
+        "before".into(),
+        Json::Str(format!("{:08x}", words[branch_idx])),
+    );
     mut_obj.insert("counterexample".into(), Json::Str(cex_str));
     mut_obj.insert("offset".into(), Json::Num((4 * branch_idx) as f64));
 
     let mut mem_obj = BTreeMap::new();
-    mem_obj.insert("after".into(), Json::Str(format!("{:08x}", bad_w[write_idx])));
-    mem_obj.insert("before".into(), Json::Str(format!("{:08x}", words[write_idx])));
+    mem_obj.insert(
+        "after".into(),
+        Json::Str(format!("{:08x}", bad_w[write_idx])),
+    );
+    mem_obj.insert(
+        "before".into(),
+        Json::Str(format!("{:08x}", words[write_idx])),
+    );
     mem_obj.insert("offset".into(), Json::Num((4 * write_idx) as f64));
     mem_obj.insert("reason".into(), Json::Str(mem_reason));
 
@@ -503,15 +614,24 @@ pub fn verify(spec_path: &Path, trace_path: &Path, binary_path: &Path) -> Result
     m.insert("abi".into(), Json::Str("schedule".into()));
     m.insert("checker".into(), Json::Str(exe_hash.clone()));
     m.insert("code".into(), Json::Str(sha256_hex(&body)));
-    m.insert("delays".into(), Json::Arr(law.ms.iter().map(|&x| Json::Int(x as i128)).collect()));
+    m.insert(
+        "delays".into(),
+        Json::Arr(law.ms.iter().map(|&x| Json::Int(x as i128)).collect()),
+    );
     m.insert("grid_checker".into(), Json::Str(exe_hash.clone()));
     m.insert("image".into(), Json::Str(sha256_hex(&image)));
     m.insert("instructions".into(), Json::Num(words.len() as f64));
-    m.insert("literals".into(), Json::Arr(reads.into_iter().map(|r| Json::Int(r as i128)).collect()));
+    m.insert(
+        "literals".into(),
+        Json::Arr(reads.into_iter().map(|r| Json::Int(r as i128)).collect()),
+    );
     m.insert("memory_control".into(), Json::Obj(mem_obj));
     m.insert("mutation".into(), Json::Obj(mut_obj));
     m.insert("offset".into(), Json::Num(off as f64));
-    m.insert("padding".into(), Json::Num((body.len() - 4 * words.len()) as f64));
+    m.insert(
+        "padding".into(),
+        Json::Num((body.len() - 4 * words.len()) as f64),
+    );
     m.insert("paths".into(), Json::Num(count as f64));
     m.insert("paths_checker".into(), Json::Str(exe_hash.clone()));
     m.insert("symbol".into(), Json::Str(law.machine));
@@ -553,10 +673,9 @@ check times = exact_or_unchanged
 reject times: instruction and bounds
 cover boundaries"#;
         let words: Vec<u32> = [
-            0x929a3fe8, 0xf2b296c8, 0xf2efffe8, 0xeb08001f, 0x540001e2, 0x4e080c00,
-            0x90000008, 0x3dc00101, 0x4ee18401, 0x90000008, 0x3dc00502, 0x4ee28402,
-            0x529a4008, 0x72ad6928, 0x8b080008, 0xad000821, 0xf9001028, 0x52800020,
-            0xd65f03c0, 0xd2800000, 0xd65f03c0,
+            0x929a3fe8, 0xf2b296c8, 0xf2efffe8, 0xeb08001f, 0x540001e2, 0x4e080c00, 0x90000008,
+            0x3dc00101, 0x4ee18401, 0x90000008, 0x3dc00502, 0x4ee28402, 0x529a4008, 0x72ad6928,
+            0x8b080008, 0xad000821, 0xf9001028, 0x52800020, 0xd65f03c0, 0xd2800000, 0xd65f03c0,
         ]
         .to_vec();
         let mut image = Vec::new();
@@ -564,19 +683,52 @@ cover boundaries"#;
             image.extend_from_slice(&v.to_le_bytes());
         }
         let c = ScheduleContract::parse(spec).unwrap();
-        let (err, paths, _, _) = prove_schedule(&c, &words, 0, &image, &[ConstRange { lo: 0, hi: 32, vm: 0 }]).unwrap();
+        let (err, paths, _, _) = prove_schedule(
+            &c,
+            &words,
+            0,
+            &image,
+            &[ConstRange {
+                lo: 0,
+                hi: 32,
+                vm: 0,
+            }],
+        )
+        .unwrap();
         assert!(err.is_none(), "{err:?}");
         assert_eq!(paths, 2);
         // Flipping branch condition must produce a counterexample
         let mut bad = words.clone();
         bad[4] ^= 1;
-        let (cex, _, _, _) = prove_schedule(&c, &bad, 0, &image, &[ConstRange { lo: 0, hi: 32, vm: 0 }]).unwrap();
+        let (cex, _, _, _) = prove_schedule(
+            &c,
+            &bad,
+            0,
+            &image,
+            &[ConstRange {
+                lo: 0,
+                hi: 32,
+                vm: 0,
+            }],
+        )
+        .unwrap();
         assert!(cex.is_some());
         // Redirecting STP base register must fail output bounds
         let mut bad_w = words.clone();
         bad_w[15] ^= 1 << 5;
         assert_eq!(
-            prove_schedule(&c, &bad_w, 0, &image, &[ConstRange { lo: 0, hi: 32, vm: 0 }]).unwrap_err(),
+            prove_schedule(
+                &c,
+                &bad_w,
+                0,
+                &image,
+                &[ConstRange {
+                    lo: 0,
+                    hi: 32,
+                    vm: 0
+                }]
+            )
+            .unwrap_err(),
             "output bounds"
         );
     }

@@ -243,10 +243,7 @@ impl Domain {
                 None => Some(true),
                 Some(pv) => Some(*cb == Some(*pv)),
             },
-            (
-                Domain::Str { eq: ceq, neq: cneq },
-                Domain::Str { eq: peq, neq: pneq },
-            ) => {
+            (Domain::Str { eq: ceq, neq: cneq }, Domain::Str { eq: peq, neq: pneq }) => {
                 if let Some(ps) = peq {
                     if ceq.as_deref() != Some(ps.as_str()) {
                         return Some(false);
@@ -308,7 +305,11 @@ fn point_in_interval(x: Rat, lo: Option<(Rat, bool)>, hi: Option<(Rat, bool)>) -
     Some(true)
 }
 
-fn self_num_nonempty(lo: Option<(Rat, bool)>, hi: Option<(Rat, bool)>, neq: &[Rat]) -> Option<bool> {
+fn self_num_nonempty(
+    lo: Option<(Rat, bool)>,
+    hi: Option<(Rat, bool)>,
+    neq: &[Rat],
+) -> Option<bool> {
     match (lo, hi) {
         (Some((lv, linc)), Some((hv, hinc))) => match lv.cmp_exact(hv)? {
             Ordering::Greater => Some(false),
@@ -498,20 +499,29 @@ fn eval_exact(expr: &Expr, env: &BTreeMap<String, Scalar>) -> Option<ExactVal> {
             }
             Some(ExactVal::Bool(false))
         }
-        Expr::If { cond, then_br, else_br } => match eval_exact(cond, env)? {
+        Expr::If {
+            cond,
+            then_br,
+            else_br,
+        } => match eval_exact(cond, env)? {
             ExactVal::Bool(true) => eval_exact(then_br, env),
             ExactVal::Bool(false) => eval_exact(else_br, env),
             _ => None,
         },
         Expr::BinArith(op, l, r) => {
-            let (ExactVal::Num(a), ExactVal::Num(b)) = (eval_exact(l, env)?, eval_exact(r, env)?) else {
+            let (ExactVal::Num(a), ExactVal::Num(b)) = (eval_exact(l, env)?, eval_exact(r, env)?)
+            else {
                 return None;
             };
             let res = match op {
                 crate::expr::ArithOp::Add => a.add(b)?,
                 crate::expr::ArithOp::Sub => a.sub(b)?,
-                crate::expr::ArithOp::Mul => Rat::new(a.num.checked_mul(b.num)?, a.den.checked_mul(b.den)?)?,
-                crate::expr::ArithOp::Div => Rat::new(a.num.checked_mul(b.den)?, a.den.checked_mul(b.num)?)?,
+                crate::expr::ArithOp::Mul => {
+                    Rat::new(a.num.checked_mul(b.num)?, a.den.checked_mul(b.den)?)?
+                }
+                crate::expr::ArithOp::Div => {
+                    Rat::new(a.num.checked_mul(b.den)?, a.den.checked_mul(b.num)?)?
+                }
             };
             Some(ExactVal::Num(res))
         }
@@ -553,9 +563,12 @@ mod tests {
         let files = BTreeSet::new();
         let imgs = BTreeSet::new();
         let unis = BTreeSet::new();
-        let (p, pv) = crate::expr::parse_and_typecheck("r.x <= 2.5", &jsons, &files, &imgs, &unis).unwrap();
-        let (c_tight, cv) = crate::expr::parse_and_typecheck("r.x <= 1.65", &jsons, &files, &imgs, &unis).unwrap();
-        let (c_loose, _) = crate::expr::parse_and_typecheck("r.x <= 3.0", &jsons, &files, &imgs, &unis).unwrap();
+        let (p, pv) =
+            crate::expr::parse_and_typecheck("r.x <= 2.5", &jsons, &files, &imgs, &unis).unwrap();
+        let (c_tight, cv) =
+            crate::expr::parse_and_typecheck("r.x <= 1.65", &jsons, &files, &imgs, &unis).unwrap();
+        let (c_loose, _) =
+            crate::expr::parse_and_typecheck("r.x <= 3.0", &jsons, &files, &imgs, &unis).unwrap();
         assert_eq!(prove_satisfiable(&c_tight, &cv), Some(true));
         assert_eq!(prove_monotonic_unsat(&c_tight, &p, &pv), Some(true));
         // Loosening must NOT be fast-proved (defers to Z3 for counterexample)
