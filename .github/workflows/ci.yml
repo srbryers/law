@@ -14,21 +14,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Z3
+      - name: Build release binary
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Self-verify LawSelf contract (zero Z3)
+        run: ./rust/target/release/law specs/law_self.law --root .
+      - name: Run 30-second verifiable demo (zero Z3 on PATH)
+        run: env PATH=/usr/bin:/bin LAW_BIN="$PWD/rust/target/release/law" ./examples/verify-demo/run_demo.sh
+      - name: Install Z3 (for Law v1 / ARM64 unit tests)
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then
             brew install z3
           else
             sudo apt-get update && sudo apt-get install -y z3
           fi
-      - name: Rust unit tests
+      - name: Rust unit tests (full suite including Z3)
         run: cargo test --manifest-path rust/Cargo.toml
-      - name: Build release binary
-        run: cargo build --release --manifest-path rust/Cargo.toml
-      - name: Self-verify LawSelf contract
-        run: ./rust/target/release/law specs/law_self.law --root .
-      - name: Run 30-second verifiable demo
-        run: LAW_BIN=./rust/target/release/law ./examples/verify-demo/run_demo.sh
       - name: Smoke test init, brief & ratchet
         run: |
           TMPDIR_TEST=$(mktemp -d)
