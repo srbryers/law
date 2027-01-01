@@ -1,7 +1,7 @@
 # Law v2 (`abi contract` + Native Law v1) — Pure-Rust Verifier
 
-`law` is a zero-dependency native Rust binary (`rust/`, < 1 MB) that runs:
-- **Law v2 (`abi contract`)** natively in **~4 ms** via a sound pure-Rust exact-rational interval prover (`fast_smt.rs`) with automatic Z3 fallback for complex/multi-variable formulas, plus comment/string-safe AST `forbid` checks and pure-Rust PNG pixel probes.
+`law` is a pure-Rust native binary (`rust/`, ~1.1 MiB, zero external crates, zero `unsafe`) that runs:
+- **Law v2 (`abi contract`)** natively in **~4 ms** via a sound pure-Rust exact-rational interval prover (`fast_smt.rs`, including verified counterexamples with zero Z3 required for conjunctive contracts, plus optional Z3 fallback for nonlinear/multi-variable formulas), comment/string-safe lexer `forbid` checks, SHA-256 `digest_of` receipt bindings, and pure-Rust PNG pixel probes.
 - **Law v1 core (`state`/`input`/`output`/Z3/trace replay)** natively with zero Python (`specs/budget.law`, `fee.law`, `quote.law`, `net.law`).
 - **Linked ARM64 Mach-O integer leaf & binary64 (`abi f64 registers|predicate|buffers`) machine proofs** natively in Rust (`arm64.rs`, `fp.rs`).
 - **ARM64 machine-code specs (`abi f64|schedule|decision|calls|scan`)** proved natively in Rust via Z3 SMT-LIB.
@@ -10,11 +10,11 @@
 
 | Failure mode | How `Law v2` blocks it |
 |---|---|
-| Shortcut hacks (species hardcodes, alpha cards, stubs, `unsafe`) | Line modes (`text`, `itext`, `symbol`, `quoted`) and comment/string-safe AST modes (`code_symbol`, `call`, `string_lit`) over non-empty globs with self-falsification |
-| Stale receipts, renders, or oracle reports | `fresh_after` verifies every `json`, `files`, `image`, and `oracle` is newer than its upstream sources |
+| Shortcut hacks (hardcoded special cases, stubs, `unsafe`, `eval`) | Line modes (`text`, `itext`, `symbol`, `quoted`) and comment/string-safe lexer modes (`code_symbol`, `call`, `string_lit`) over non-empty globs with self-falsification |
+| Stale or `touch`-spoofed receipts, renders, or oracle reports | `fresh_after` checks mtime lineage; `digest_of <dep> [at "<field>"]` cryptographically verifies a JSON receipt's SHA-256 against the current source tree |
 | Unchanged / blank / low-res renders | `image` decodes PNGs natively in pure Rust with `width()`, `height()`, `mean_luma()`, `min_luma()`, `max_luma()`, and `pixel_rmse(a, b)` probes |
-| Loosening thresholds or dropping rules across rounds | `extends` and `--against` prove `child => parent` symbolically in Z3 (`child and not parent` must be `unsat`) |
-| Deleting or tampering with contracts in git | `universal-laws-gate.mjs --strict --diff-base <ref>` auto-verifies `abi contract` files with `--against <ref>` and blocks deletion |
+| Loosening thresholds or dropping rules across rounds | `extends` and `--against` prove `child => parent` symbolically via pure-Rust exact-rational interval proving (with Z3 fallback for nonlinear formulas) and emit concrete counterexamples |
+| Deleting or tampering with contracts in git | Run `law <contract.law> --against <base_ref_contract.law>` in CI to block threshold loosening or dropped rules |
 | Fake or vacuous checks | Every `measure` and `ratchet` requires a `reject` mutation proved statically in Z3 and live on real receipts/probes |
 | Single-family or failed blind reviews | `oracle` verifies distinct `ok` model families (`min_families`), freshness, and optional `max_spotted` |
 | Comment-only specs, umbrella dumps, or missing formal coverage | `universe` extracts closed-world entities in pure Rust; `complete` proves `U = M ⊔ W ⊔ G` with comment-stripped executable token & variant coverage, `max_fan_in`, solver receipts, per-entity no-downgrade, and automatic static + live anti-vacuity falsifications |
@@ -31,7 +31,7 @@ abi contract
 [extends <relative_parent.law>]
 
 sources <name> = "<glob>" [| "<glob2>" ...]
-json    <name> = "<path>" [fresh_after <dep>[, <dep>...]]
+json    <name> = "<path>" [fresh_after <dep>[, <dep>...]] [digest_of <dep> [at "<json.path>"] [, ...]]
 files   <name> = "<glob>" [fresh_after <dep>[, <dep>...]]
 image   <name> = "<path>" [fresh_after <dep>[, <dep>...]]
 

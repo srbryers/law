@@ -2,11 +2,14 @@
 
 **Executable contracts, static proofs, and machine-code verification for AI coding agents.**
 
-Law is a single, zero-dependency, pure-Rust binary (**~1.1 MiB**, zero external crates, zero `unsafe` — self-verified by [`specs/law_self.law`](specs/law_self.law)) that checks software and coding-agent work in milliseconds.
+Law is a single pure-Rust binary (**~1.1 MiB**, zero external crates, zero `unsafe` — self-verified by [`specs/law_self.law`](specs/law_self.law)) that checks software and coding-agent work in milliseconds.
+
+- **Zero runtime dependencies for `abi contract`:** Pure-Rust exact-rational interval prover handles satisfiability, `reject` controls, and `--against` monotonic proofs (including counterexamples) without Z3.
+- **Optional `z3` on `PATH`:** Used only for nonlinear/multi-variable SMT fallback, `Law v1` inductive state-machine proofs, and ARM64 Mach-O machine-code proofs.
 
 ## 30-Second Reproducible Demo
 
-Clone, build from source (zero crates to download), and run the self-contained demo:
+Clone, build from source (zero crates to download, no Z3 required), and run the self-contained demo:
 
 ```bash
 git clone https://github.com/srbryers/law && cd law
@@ -14,9 +17,9 @@ cargo build --release --manifest-path rust/Cargo.toml
 ./examples/verify-demo/run_demo.sh
 ```
 
-`run_demo.sh` runs 5 concrete checks on a fresh temp workspace (and is executed on every commit in GitHub Actions on both macOS and Ubuntu):
+`run_demo.sh` runs 5 concrete checks on a fresh temp workspace with **no Z3 on `PATH`** (and is executed on every commit in GitHub Actions on both macOS and Ubuntu):
 
-1. **Self-verifies Law's own source** (`specs/law_self.law`: 0 `unsafe`, 0 shell spawns, 0 `todo!()`, 0 external crates).
+1. **Self-verifies Law's own source** (`specs/law_self.law`: 0 `unsafe`, 0 shell invocations, 0 `todo!()`, 0 external crates).
 2. **Verifies a clean codebase + anti-vacuity `reject` controls** (`contract_v1.law` passes; comments mentioning `eval()` are ignored).
 3. **Catches an injected shortcut** (`eval(s)` in real code fails closed on `no_eval` with exact `file:line`).
 4. **Catches a stale test receipt** (editing source after `metrics.json` fails closed on `fresh_after`).
@@ -29,6 +32,10 @@ cargo build --release --manifest-path rust/Cargo.toml
 ```bash
 brew install srbryers/tap/law
 ```
+
+### Prebuilt binaries (macOS ARM64 & Linux x86_64)
+
+Download `law-v2.4.1-darwin-arm64.tar.gz` or `law-v2.4.1-linux-x86_64.tar.gz` (with `SHA256SUMS`) from [GitHub Releases](https://github.com/srbryers/law/releases).
 
 ### Build from source (macOS & Linux)
 
@@ -46,7 +53,7 @@ law init . --hooks
 # 2. Print the concise constraint sheet for an agent's SessionStart hook
 law brief contract.law --root .
 
-# 3. Verify fail-closed (sources, AST forbids, freshness, PNG probes, ratchets, rejects)
+# 3. Verify fail-closed (sources, lexer forbids, freshness/digests, PNG probes, ratchets, rejects)
 law contract.law --root .
 
 # 4. Auto-lock winning metrics into the next child version (monotonically proved via --against)
@@ -59,10 +66,10 @@ Formal verification does not eliminate every bug in a real codebase. It eliminat
 
 | Class of bug | Caught by Law? | How it is verified |
 |---|---|---|
-| Weakened thresholds / loosened test gates | **Yes** | Exact-rational interval prover (with Z3 fallback) proves child contracts monotonically tighten parent bounds (`extends` / `--against`). |
+| Weakened thresholds / loosened test gates | **Yes** | Pure-Rust exact-rational interval prover (with optional Z3 fallback for nonlinear/multi-variable formulas) proves child contracts monotonically tighten parent bounds (`extends` / `--against`) and emits concrete counterexamples when loosened. |
 | Vacuous assertions (tests that never fail) | **Yes** | Mandatory `reject` mutation controls prove every `measure` / `ratchet` actually fails when its input is corrupted. |
-| Agent shortcuts (`eval`, `todo!()`, `unsafe`, stubs) | **Yes** | Comment- and string-safe AST lexer (`forbid code_symbol`, `forbid call`, `forbid string_lit`) across Rust, Swift, JS/TS, Python, C/C++, and WGSL. |
-| Stale screenshots, logs, or test receipts | **Yes** | `fresh_after` lineage check rejects any receipt older than the source files it measures. |
+| Agent shortcuts (`eval`, `todo!()`, `unsafe`, stubs) | **Yes** | Comment- and string-safe multi-language lexer (`forbid code_symbol`, `forbid call`, `forbid string_lit`) across Rust, Swift, JS/TS, Python, C/C++, and WGSL. |
+| Stale or spoofed screenshots, logs, or test receipts | **Yes** | `fresh_after` checks mtime lineage; `digest_of <sources>` cryptographically verifies the receipt's SHA-256 against the current source tree so `touch` or `git checkout` cannot spoof freshness. |
 | Blank / black / unchanged visual renders | **Yes** | Pure-Rust PNG pixel probes (`width`, `height`, `mean_luma`, `min_luma`, `max_luma`, `pixel_rmse`). |
 | Unfenced async races, missing state-machine coverage, CSS cascade clobbers | **Yes** | Pure-Rust extractors (`races`, `universe` + `complete`, `singularity`, `css_ui`, `trace`). |
 | Synchronous state-machine & ARM64 leaf arithmetic / buffer-bounds bugs | **Yes** (with Z3) | `Law v1` inductive Z3 proofs + concrete `--trace` replay, plus Mach-O ARM64 `abi f64`, `abi schedule`, `abi decision`, `abi calls`, `abi scan`. |
@@ -72,10 +79,10 @@ Formal verification does not eliminate every bug in a real codebase. It eliminat
 
 ## Core Capabilities (`Law v2.4`)
 
-- **Comment- and string-safe AST forbids** (`forbid code_symbol`, `forbid call`, `forbid string_lit`, `forbid text`, `forbid symbol`).
-- **Freshness proofs** (`fresh_after`) ensuring receipts, renders, and logs are strictly newer than every source file they measure.
+- **Comment- and string-safe lexer forbids** (`forbid code_symbol`, `forbid call`, `forbid string_lit`, `forbid text`, `forbid symbol`).
+- **Freshness & cryptographic content-hash proofs** (`fresh_after` for mtime lineage; `digest_of <dep> [at "<field>"]` for tamper-evident SHA-256 receipt binding).
 - **Pure-Rust PNG pixel probes** (`width`, `height`, `mean_luma`, `min_luma`, `max_luma`, `pixel_rmse`).
-- **Monotonic inheritance (`extends` + `--against`)** proved mathematically via Law's built-in exact-rational interval prover (with automatic Z3 fallback for nonlinear arithmetic).
+- **Monotonic inheritance (`extends` + `--against`)** proved mathematically via Law's built-in exact-rational interval prover with self-verified counterexamples (and optional Z3 fallback for nonlinear arithmetic).
 - **Completeness, async races, singularity & CSS/UI extractors** (`universe`/`complete`, `races`, `singularity`, `css_ui`, `trace`).
 - **Mandatory anti-vacuity `reject` controls** proving every check actually fails when mutated.
 - **Machine-code & formal specs (`Law v1` + ARM64):** Synchronous state machines (`law <spec.law> --trace <trace.json>`) and compiled ARM64 Mach-O functions (`abi f64`, `abi schedule`, `abi decision`, `abi calls`, `abi scan`) via Z3 SMT-LIB proofs.

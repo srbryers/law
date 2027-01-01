@@ -77,6 +77,9 @@ impl ForbidMode {
 pub struct ArtifactSpec {
     pub path: String,
     pub fresh_after: Vec<String>,
+    /// Optional cryptographic content-hash bindings `(dep_name, json_field_path)` on `json` receipts.
+    /// Verifies that `json.<field>` equals Law's freshly computed SHA-256 digest of `dep_name`.
+    pub digest_of: Vec<(String, String)>,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -601,22 +604,62 @@ impl Contract {
                         return Err(format!("invalid artifact name {key:?}"));
                     }
                     let (path_str, tail) = parse_single_quoted_prefix(rhs)?;
-                    let deps = if tail.is_empty() {
-                        Vec::new()
-                    } else if let Some(d_raw) = tail.strip_prefix("fresh_after ") {
-                        let d: Vec<String> = d_raw
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|x| !x.is_empty())
-                            .map(String::from)
-                            .collect();
-                        if d.is_empty() {
-                            return Err("empty fresh_after list".into());
+                    let mut deps: Vec<String> = Vec::new();
+                    let mut digest_bindings: Vec<(String, String)> = Vec::new();
+                    let mut rem = tail.trim();
+                    while !rem.is_empty() {
+                        if let Some(after) = rem.strip_prefix("fresh_after ") {
+                            let (seg, next_rem) = match after.find(" digest_of ") {
+                                Some(pos) => (&after[..pos], after[pos + 1..].trim()),
+                                None => (after, ""),
+                            };
+                            let d: Vec<String> = seg
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|x| !x.is_empty())
+                                .map(String::from)
+                                .collect();
+                            if d.is_empty() {
+                                return Err("empty fresh_after list".into());
+                            }
+                            deps.extend(d);
+                            rem = next_rem;
+                        } else if let Some(after) = rem.strip_prefix("digest_of ") {
+                            if art_kind != "json" {
+                                return Err(format!(
+                                    "digest_of is only supported on json artifacts (not {art_kind})"
+                                ));
+                            }
+                            let (seg, next_rem) = match after.find(" fresh_after ") {
+                                Some(pos) => (&after[..pos], after[pos + 1..].trim()),
+                                None => (after, ""),
+                            };
+                            for item in seg.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                                let (dep, field) = if let Some((d, f_raw)) = item.split_once(" at ")
+                                {
+                                    let (f, extra) = parse_single_quoted_prefix(f_raw.trim())?;
+                                    if !extra.trim().is_empty() {
+                                        return Err(format!(
+                                            "unexpected trailing tokens after digest_of field: {extra:?}"
+                                        ));
+                                    }
+                                    (d.trim().to_string(), f)
+                                } else {
+                                    (item.to_string(), "source_sha256".to_string())
+                                };
+                                if !is_valid_name(&dep) {
+                                    return Err(format!("invalid digest_of target {dep:?}"));
+                                }
+                                digest_bindings.push((dep, field));
+                            }
+                            if digest_bindings.is_empty() {
+                                return Err("empty digest_of list".into());
+                            }
+                            rem = next_rem;
+                        } else {
+                            return Err(format!("unexpected trailing clause {rem:?}"));
                         }
-                        d
-                    } else {
-                        return Err(format!("unexpected trailing clause {tail:?}"));
-                    };
+                    }
                     if let Some(p) = &parent {
                         let ptable = match art_kind {
                             "json" => &p.jsons,
@@ -632,11 +675,20 @@ impl Contract {
                                     key
                                 ));
                             }
+                            for binding in &pspec.digest_of {
+                                if !digest_bindings.contains(binding) {
+                                    return Err(format!(
+                                        "child cannot drop inherited digest_of binding {} (at {:?}) on {}",
+                                        binding.0, binding.1, key
+                                    ));
+                                }
+                            }
                         }
                     }
                     let spec = ArtifactSpec {
                         path: path_str,
                         fresh_after: deps,
+                        digest_of: digest_bindings,
                     };
                     match art_kind {
                         "json" => {
@@ -1079,6 +1131,11 @@ impl Contract {
                     return Err(format!("json {k}: unknown fresh_after target {dep:?}"));
                 }
             }
+            for (dep, _) in &spec.digest_of {
+                if !all_artifacts.contains(dep) || dep == k {
+                    return Err(format!("json {k}: unknown digest_of target {dep:?}"));
+                }
+            }
         }
         for (k, spec) in &files {
             for dep in &spec.fresh_after {
@@ -1381,36 +1438,43 @@ impl Contract {
         type Z3Job = (String, BTreeMap<String, Kind>, Vec<String>, &'static str);
         let mut jobs: Vec<Z3Job> = Vec::new();
         for (key, spec) in &self.checks {
-            if fast_smt::prove_satisfiable(&spec.expr, &spec.vars) == Some(true) {
-                obligations.push(format!("satisfiable {key}"));
-            } else {
-                let env = make_env(&spec.vars);
-                let pred = expr::to_smt(&spec.expr, &env)?;
-                jobs.push((
-                    format!("satisfiable {key}"),
-                    spec.vars.clone(),
-                    vec![pred],
-                    "sat",
-                ));
+            match fast_smt::prove_satisfiable(&spec.expr, &spec.vars) {
+                Some(true) => obligations.push(format!("satisfiable {key}")),
+                Some(false) => {
+                    return Err(format!("satisfiable {key}: expected sat, got unsat"));
+                }
+                None => {
+                    let env = make_env(&spec.vars);
+                    let pred = expr::to_smt(&spec.expr, &env)?;
+                    jobs.push((
+                        format!("satisfiable {key}"),
+                        spec.vars.clone(),
+                        vec![pred],
+                        "sat",
+                    ));
+                }
             }
 
-            if fast_smt::prove_reject_sat(&spec.expr, &spec.vars, &self.rejects[key]) == Some(true)
-            {
-                obligations.push(format!("reject_static {key}"));
-            } else {
-                let env = make_env(&spec.vars);
-                let pred = expr::to_smt(&spec.expr, &env)?;
-                let mut mut_terms = Vec::new();
-                for (field, val) in &self.rejects[key] {
-                    mut_terms.push(format!("(= {} {})", env[field], val.to_smt()?));
+            match fast_smt::prove_reject_sat(&spec.expr, &spec.vars, &self.rejects[key]) {
+                Some(true) => obligations.push(format!("reject_static {key}")),
+                Some(false) => {
+                    return Err(format!("reject_static {key}: expected sat, got unsat"));
                 }
-                mut_terms.push(crate::json::s1("not", &pred));
-                jobs.push((
-                    format!("reject_static {key}"),
-                    spec.vars.clone(),
-                    mut_terms,
-                    "sat",
-                ));
+                None => {
+                    let env = make_env(&spec.vars);
+                    let pred = expr::to_smt(&spec.expr, &env)?;
+                    let mut mut_terms = Vec::new();
+                    for (field, val) in &self.rejects[key] {
+                        mut_terms.push(format!("(= {} {})", env[field], val.to_smt()?));
+                    }
+                    mut_terms.push(crate::json::s1("not", &pred));
+                    jobs.push((
+                        format!("reject_static {key}"),
+                        spec.vars.clone(),
+                        mut_terms,
+                        "sat",
+                    ));
+                }
             }
         }
 
@@ -1515,6 +1579,14 @@ impl Contract {
                 if !is_subset(&pspec.fresh_after, &cspec.fresh_after) {
                     return Err(format!("{tag}: dropped fresh_after on json {akey:?}"));
                 }
+                for binding in &pspec.digest_of {
+                    if !cspec.digest_of.contains(binding) {
+                        return Err(format!(
+                            "{tag}: dropped digest_of {} (at {:?}) on json {akey:?}",
+                            binding.0, binding.1
+                        ));
+                    }
+                }
             }
             for (akey, pspec) in &prev.files {
                 let cspec = self
@@ -1567,17 +1639,25 @@ impl Contract {
                     merged.insert(v.clone(), *k);
                 }
                 let env = make_env(&merged);
-                if fast_smt::prove_monotonic_unsat(&cchk.expr, &pchk.expr, &merged) == Some(true) {
-                    obligations.push(format!("monotonic {ckey} ({tag})"));
-                } else {
-                    let p_smt = expr::to_smt(&pchk.expr, &env)?;
-                    let c_smt = expr::to_smt(&cchk.expr, &env)?;
-                    jobs.push((
-                        format!("monotonic {ckey} ({tag})"),
-                        merged,
-                        vec![c_smt, crate::json::s1("not", &p_smt)],
-                        "unsat",
-                    ));
+                match fast_smt::check_monotonic(&cchk.expr, &pchk.expr, &merged, &env) {
+                    fast_smt::MonotonicCheck::Proved => {
+                        obligations.push(format!("monotonic {ckey} ({tag})"));
+                    }
+                    fast_smt::MonotonicCheck::Counterexample(detail) => {
+                        return Err(format!(
+                            "monotonic {ckey} ({tag}): expected unsat, got {detail}"
+                        ));
+                    }
+                    fast_smt::MonotonicCheck::Unknown => {
+                        let p_smt = expr::to_smt(&pchk.expr, &env)?;
+                        let c_smt = expr::to_smt(&cchk.expr, &env)?;
+                        jobs.push((
+                            format!("monotonic {ckey} ({tag})"),
+                            merged,
+                            vec![c_smt, crate::json::s1("not", &p_smt)],
+                            "unsat",
+                        ));
+                    }
                 }
             }
         }
@@ -1821,6 +1901,47 @@ impl Contract {
                     }
                 }
                 obligations.push(format!("fresh {name} after {dep}"));
+            }
+        }
+
+        // 2b. Enforce cryptographic SHA-256 content-hash bindings (`digest_of`)
+        let digest_of_target = |dep: &str| -> Result<String, String> {
+            for prefix in ["sources", "files", "json", "image", "oracle"] {
+                let key = format!("{prefix}:{dep}");
+                if let Some(Json::Obj(m)) = artifact_digests.get(&key) {
+                    if let Some(Json::Str(s)) = m.get("sha256") {
+                        return Ok(s.clone());
+                    }
+                }
+            }
+            Err(format!("unknown digest_of target {dep:?}"))
+        };
+        for (name, spec) in &self.jsons {
+            if spec.digest_of.is_empty() {
+                continue;
+            }
+            let doc = &json_docs[name];
+            for (dep, field) in &spec.digest_of {
+                let expected = digest_of_target(dep)?;
+                let segs: Vec<&str> = field.split('.').collect();
+                let full_path = format!("{name}.{field}");
+                let val = lookup_json_path(doc, &segs, &full_path)?;
+                let got = match val {
+                    Json::Str(s) => s.as_str(),
+                    _ => {
+                        return Err(format!(
+                            "stale digest on {name}: {full_path} must be a hex sha256 string"
+                        )
+                        .into());
+                    }
+                };
+                if !got.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "stale digest on {name}: {dep} sha256 mismatch at {full_path} (receipt={got}, actual={expected})"
+                    )
+                    .into());
+                }
+                obligations.push(format!("digest {name} matches {dep}"));
             }
         }
 
@@ -4406,4 +4527,79 @@ pub fn verify_detailed(path: &Path, opts: VerifyOptions<'_>) -> Result<Json, Ver
         Json::Arr(obligations.into_iter().map(Json::Str).collect()),
     );
     Ok(Json::Obj(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_of_verifies_content_hash_and_blocks_touch_spoofing() {
+        let dir = std::env::temp_dir().join(format!(
+            "law-digest-of-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let src_path = dir.join("src/app.ts");
+        fs::write(&src_path, "export const x = 1;\n").unwrap();
+
+        let src_digest = digest_file_set(&[src_path.clone()]).unwrap();
+        let receipt_path = dir.join("metrics.json");
+        fs::write(
+            &receipt_path,
+            format!(r#"{{"source_sha256": "{src_digest}", "tests_passed": 42}}"#),
+        )
+        .unwrap();
+
+        let contract_v1 = dir.join("v1.law");
+        fs::write(
+            &contract_v1,
+            r#"law DigestTest
+abi contract
+sources app = "src/**/*.ts"
+json metrics = "metrics.json" digest_of app
+ratchet tests_passed = metrics.tests_passed >= 40
+reject tests_passed: metrics.tests_passed = 10
+"#,
+        )
+        .unwrap();
+
+        // 1. Valid SHA-256 passes
+        verify(&contract_v1, Some(&dir), Some(&dir), None, false).unwrap();
+
+        // 2. Modifying source breaks digest_of even if receipt is rewritten/touched newer
+        fs::write(&src_path, "export const x = 2;\n").unwrap();
+        fs::write(
+            &receipt_path,
+            format!(r#"{{"source_sha256": "{src_digest}", "tests_passed": 42}}"#),
+        )
+        .unwrap();
+        let err = verify(&contract_v1, Some(&dir), Some(&dir), None, false).unwrap_err();
+        assert!(
+            err.to_string().contains("sha256 mismatch"),
+            "expected sha256 mismatch, got: {err}"
+        );
+
+        // 3. Dropping digest_of in child contract fails --against monotonicity
+        let contract_v2 = dir.join("v2.law");
+        fs::write(
+            &contract_v2,
+            r#"law DigestTestV2
+abi contract
+sources app = "src/**/*.ts"
+json metrics = "metrics.json"
+ratchet tests_passed = metrics.tests_passed >= 40
+reject tests_passed: metrics.tests_passed = 10
+"#,
+        )
+        .unwrap();
+        let mono_err = verify(&contract_v2, None, None, Some(&contract_v1), false).unwrap_err();
+        assert!(
+            mono_err.to_string().contains("dropped digest_of"),
+            "expected dropped digest_of error, got: {mono_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

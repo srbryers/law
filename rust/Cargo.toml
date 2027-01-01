@@ -1,7 +1,10 @@
 [package]
 name = "law"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/srbryers/law"
+readme = "../README.md"
 description = "Native executable contract, completeness, race-detection, singularity, CSS/UI & trace verifier (Law v2.4)"
 
 [[bin]]

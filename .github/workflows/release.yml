@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: darwin-arm64
+          - os: ubuntu-latest
+            target: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Verify zero-Z3 demo with release binary
+        run: env PATH=/usr/bin:/bin LAW_BIN="$PWD/rust/target/release/law" ./examples/verify-demo/run_demo.sh
+      - name: Package tarball
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          tar -czf "dist/law-${TAG}-${{ matrix.target }}.tar.gz" -C rust/target/release law
+      - uses: actions/upload-artifact@v4
+        with:
+          name: law-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum law-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" dist/law-*.tar.gz dist/SHA256SUMS \
+            --title "Law ${TAG}" \
+            --generate-notes

@@ -1,10 +1,11 @@
 //! Sound pure-Rust exact-rational interval & witness prover for Law v2.
 //!
 //! Discharges single-variable and conjunctive bound obligations (satisfiability,
-//! concrete `reject` falsification, and `child => parent` monotonic inclusion)
-//! in microseconds with exact `i128` rational arithmetic and ZERO false positives.
-//! Any multi-variable, disjunctive (`or`), arithmetic, or failing formula returns
-//! `None` so the caller falls back to Z3 for complete solving and counterexamples.
+//! concrete `reject` falsification, and `child => parent` monotonic inclusion
+//! including verified counterexamples) in microseconds with exact `i128`
+//! rational arithmetic and ZERO false positives.
+//! Any multi-variable, disjunctive (`or`), or arithmetic formula returns
+//! `None` so the caller falls back to Z3 for complete solving.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -75,6 +76,98 @@ impl Rat {
         let lhs = self.num.checked_mul(other.den)?;
         let rhs = other.num.checked_mul(self.den)?;
         Some(lhs.cmp(&rhs))
+    }
+
+    pub fn midpoint(self, other: Rat) -> Option<Rat> {
+        let sum = self.add(other)?;
+        Rat::new(sum.num, sum.den.checked_mul(2)?)
+    }
+
+    /// Format as a decimal or SMT-style rational string for counterexamples.
+    pub fn to_smt_value(self) -> String {
+        if self.den == 1 {
+            return format!("{}.0", self.num);
+        }
+        // Check if denominator is 2^a * 5^b (terminating decimal)
+        let mut d = self.den;
+        let mut twos = 0u32;
+        let mut fives = 0u32;
+        while d % 2 == 0 {
+            d /= 2;
+            twos += 1;
+        }
+        while d % 5 == 0 {
+            d /= 5;
+            fives += 1;
+        }
+        if d == 1 {
+            let places = twos.max(fives);
+            if places <= 12 {
+                let scale = 10i128.pow(places);
+                if let Some(scaled) = self.num.checked_mul(scale / self.den) {
+                    let neg = scaled < 0;
+                    let abs = scaled.unsigned_abs();
+                    let s = scale as u128;
+                    let whole = abs / s;
+                    let frac = abs % s;
+                    let frac_str = format!("{:0width$}", frac, width = places as usize);
+                    let trimmed = frac_str.trim_end_matches('0');
+                    let frac_out = if trimmed.is_empty() { "0" } else { trimmed };
+                    return if neg {
+                        format!("(- {whole}.{frac_out})")
+                    } else {
+                        format!("{whole}.{frac_out}")
+                    };
+                }
+            }
+        }
+        if self.num < 0 {
+            format!("(/ (- {}.0) {}.0)", self.num.unsigned_abs(), self.den)
+        } else {
+            format!("(/ {}.0 {}.0)", self.num, self.den)
+        }
+    }
+
+    /// Convert to a `Scalar::Num` when representable as a finite decimal (for self-verification).
+    pub fn to_scalar(self) -> Option<Scalar> {
+        let mut d = self.den;
+        let mut twos = 0u32;
+        let mut fives = 0u32;
+        while d % 2 == 0 {
+            d /= 2;
+            twos += 1;
+        }
+        while d % 5 == 0 {
+            d /= 5;
+            fives += 1;
+        }
+        if d != 1 {
+            return None;
+        }
+        let places = twos.max(fives);
+        if places > 18 {
+            return None;
+        }
+        let scale = 10i128.checked_pow(places)?;
+        let scaled = self.num.checked_mul(scale / self.den)?;
+        let neg = scaled < 0;
+        let abs = scaled.unsigned_abs();
+        let s = scale as u128;
+        let raw = if places == 0 {
+            format!("{}{}", if neg { "-" } else { "" }, abs)
+        } else {
+            let whole = abs / s;
+            let frac = abs % s;
+            let frac_str = format!("{:0width$}", frac, width = places as usize);
+            let trimmed = frac_str.trim_end_matches('0');
+            if trimmed.is_empty() {
+                format!("{}{whole}", if neg { "-" } else { "" })
+            } else {
+                format!("{}{whole}.{trimmed}", if neg { "-" } else { "" })
+            }
+        };
+        let f: f64 = raw.parse().ok()?;
+        Some(Scalar::Num(f, raw))
     }
 }
 
@@ -263,6 +356,242 @@ impl Domain {
             _ => None,
         }
     }
+
+    /// Pick a concrete `ExactVal` inside `self` (for building full counterexample assignments).
+    fn pick_sample(&self) -> Option<ExactVal> {
+        match self {
+            Domain::Num { lo, hi, neq } => {
+                if !self_num_nonempty(*lo, *hi, neq)? {
+                    return None;
+                }
+                let one = Rat { num: 1, den: 1 };
+                let zero = Rat { num: 0, den: 1 };
+                match (*lo, *hi) {
+                    (Some((lv, linc)), Some((hv, hinc))) => {
+                        if linc && !neq.contains(&lv) {
+                            return Some(ExactVal::Num(lv));
+                        }
+                        if hinc && !neq.contains(&hv) {
+                            return Some(ExactVal::Num(hv));
+                        }
+                        let a = lv;
+                        let mut b = hv;
+                        for _ in 0..64 {
+                            let m = a.midpoint(b)?;
+                            if !neq.contains(&m) {
+                                return Some(ExactVal::Num(m));
+                            }
+                            b = m;
+                            if a.cmp_exact(b) == Some(Ordering::Equal) {
+                                break;
+                            }
+                        }
+                        None
+                    }
+                    (Some((lv, linc)), None) => {
+                        let mut cand = if linc { lv } else { lv.add(one)? };
+                        for _ in 0..64 {
+                            if !neq.contains(&cand) {
+                                return Some(ExactVal::Num(cand));
+                            }
+                            cand = cand.add(one)?;
+                        }
+                        None
+                    }
+                    (None, Some((hv, hinc))) => {
+                        let mut cand = if hinc { hv } else { hv.sub(one)? };
+                        for _ in 0..64 {
+                            if !neq.contains(&cand) {
+                                return Some(ExactVal::Num(cand));
+                            }
+                            cand = cand.sub(one)?;
+                        }
+                        None
+                    }
+                    (None, None) => {
+                        let mut cand = zero;
+                        for _ in 0..64 {
+                            if !neq.contains(&cand) {
+                                return Some(ExactVal::Num(cand));
+                            }
+                            cand = cand.add(one)?;
+                        }
+                        None
+                    }
+                }
+            }
+            Domain::Bool(Some(b)) => Some(ExactVal::Bool(*b)),
+            Domain::Bool(None) => Some(ExactVal::Bool(false)),
+            Domain::Str { eq: Some(s), neq } => {
+                if neq.iter().any(|x| x == s) {
+                    None
+                } else {
+                    Some(ExactVal::Str(s.clone()))
+                }
+            }
+            Domain::Str { eq: None, neq } => {
+                for i in 0..64 {
+                    let cand = if i == 0 {
+                        String::new()
+                    } else {
+                        format!("v{i}")
+                    };
+                    if !neq.iter().any(|x| x == &cand) {
+                        return Some(ExactVal::Str(cand));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Pick a concrete value inside `self` that is strictly OUTSIDE `other`.
+    fn pick_witness_outside(&self, other: &Domain) -> Option<ExactVal> {
+        let one = Rat { num: 1, den: 1 };
+        match (self, other) {
+            (
+                Domain::Num {
+                    lo: clo,
+                    hi: chi,
+                    neq: cneq,
+                },
+                Domain::Num {
+                    lo: plo,
+                    hi: phi,
+                    neq: pneq,
+                },
+            ) => {
+                if !self_num_nonempty(*clo, *chi, cneq)? {
+                    return None;
+                }
+                // Violation on lower bound: pick x in child with x < pv (or x == pv when !pinc)
+                if let Some((pv, pinc)) = *plo {
+                    match *clo {
+                        None => {
+                            let mut cand = pv.sub(one)?;
+                            if let Some((hv, _)) = *chi {
+                                if cand.cmp_exact(hv)? != Ordering::Less {
+                                    cand = hv.sub(one)?;
+                                }
+                            }
+                            for _ in 0..64 {
+                                if point_in_interval(cand, *clo, *chi)? && !cneq.contains(&cand) {
+                                    return Some(ExactVal::Num(cand));
+                                }
+                                cand = cand.sub(one)?;
+                            }
+                        }
+                        Some((cv, cinc)) => match cv.cmp_exact(pv)? {
+                            Ordering::Less => {
+                                if cinc && !cneq.contains(&cv) {
+                                    return Some(ExactVal::Num(cv));
+                                }
+                                let upper = match *chi {
+                                    Some((hv, _)) if hv.cmp_exact(pv)? == Ordering::Less => hv,
+                                    _ => pv,
+                                };
+                                let a = cv;
+                                let mut b = upper;
+                                for _ in 0..64 {
+                                    let m = a.midpoint(b)?;
+                                    if !cneq.contains(&m) {
+                                        return Some(ExactVal::Num(m));
+                                    }
+                                    b = m;
+                                }
+                            }
+                            Ordering::Equal if !pinc && cinc && !cneq.contains(&cv) => {
+                                return Some(ExactVal::Num(cv));
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                // Violation on upper bound: pick x in child with x > pv (or x == pv when !pinc)
+                if let Some((pv, pinc)) = *phi {
+                    match *chi {
+                        None => {
+                            let mut cand = pv.add(one)?;
+                            if let Some((lv, _)) = *clo {
+                                if cand.cmp_exact(lv)? != Ordering::Greater {
+                                    cand = lv.add(one)?;
+                                }
+                            }
+                            for _ in 0..64 {
+                                if point_in_interval(cand, *clo, *chi)? && !cneq.contains(&cand) {
+                                    return Some(ExactVal::Num(cand));
+                                }
+                                cand = cand.add(one)?;
+                            }
+                        }
+                        Some((cv, cinc)) => match cv.cmp_exact(pv)? {
+                            Ordering::Greater => {
+                                if cinc && !cneq.contains(&cv) {
+                                    return Some(ExactVal::Num(cv));
+                                }
+                                let lower = match *clo {
+                                    Some((lv, _)) if lv.cmp_exact(pv)? == Ordering::Greater => lv,
+                                    _ => pv,
+                                };
+                                let mut a = lower;
+                                let b = cv;
+                                for _ in 0..64 {
+                                    let m = a.midpoint(b)?;
+                                    if !cneq.contains(&m) {
+                                        return Some(ExactVal::Num(m));
+                                    }
+                                    a = m;
+                                }
+                            }
+                            Ordering::Equal if !pinc && cinc && !cneq.contains(&cv) => {
+                                return Some(ExactVal::Num(cv));
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                // Violation on excluded points in parent
+                for &ex in pneq {
+                    if point_in_interval(ex, *clo, *chi)? && !cneq.contains(&ex) {
+                        return Some(ExactVal::Num(ex));
+                    }
+                }
+                None
+            }
+            (Domain::Bool(cb), Domain::Bool(Some(pv))) => match *cb {
+                None => Some(ExactVal::Bool(!pv)),
+                Some(cv) if cv != *pv => Some(ExactVal::Bool(cv)),
+                _ => None,
+            },
+            (Domain::Str { eq: ceq, neq: cneq }, Domain::Str { eq: peq, neq: pneq }) => {
+                if let Some(ps) = peq {
+                    if let Some(cs) = ceq {
+                        if cs != ps && !cneq.contains(cs) {
+                            return Some(ExactVal::Str(cs.clone()));
+                        }
+                    } else {
+                        for i in 0..64 {
+                            let cand = format!("other_{i}");
+                            if &cand != ps && !cneq.contains(&cand) {
+                                return Some(ExactVal::Str(cand));
+                            }
+                        }
+                    }
+                }
+                for ex in pneq {
+                    if let Some(cs) = ceq {
+                        if cs == ex && !cneq.contains(cs) {
+                            return Some(ExactVal::Str(cs.clone()));
+                        }
+                    } else if !cneq.contains(ex) {
+                        return Some(ExactVal::Str(ex.clone()));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 fn merge_lo(cur: Option<(Rat, bool)>, next: (Rat, bool)) -> Option<Option<(Rat, bool)>> {
@@ -338,12 +667,19 @@ fn flip_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
+/// Outcome of `extract_conjunctive_domains`: valid domains, proved contradiction, or unsupported formula.
+enum ExtractOutcome {
+    Domains(crate::json::SmallMap<String, Domain>),
+    Contradiction,
+    Unsupported,
+}
+
 /// Extract a conjunctive per-variable domain map if `expr` is strictly a conjunction
 /// of `var <op> lit` / `lit <op> var` / `var` / `not var` atoms.
 fn extract_conjunctive_domains(
     expr: &Expr,
     vars: &BTreeMap<String, Kind>,
-) -> Option<crate::json::SmallMap<String, Domain>> {
+) -> ExtractOutcome {
     let mut domains: crate::json::SmallMap<String, Domain> = crate::json::SmallMap::new();
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
@@ -354,76 +690,97 @@ fn extract_conjunctive_domains(
                 }
             }
             Expr::Var(name) => {
-                let kind = *vars.get(name)?;
+                let Some(&kind) = vars.get(name) else {
+                    return ExtractOutcome::Unsupported;
+                };
                 if kind != Kind::Bool {
-                    return None;
+                    return ExtractOutcome::Unsupported;
                 }
                 let dom = domains
                     .entry(name.clone())
                     .or_insert_with(|| Domain::unrestricted(kind));
-                if !dom.constrain(CmpOp::Eq, &Scalar::Bool(true))? {
-                    return None;
+                match dom.constrain(CmpOp::Eq, &Scalar::Bool(true)) {
+                    Some(true) => {}
+                    Some(false) => return ExtractOutcome::Contradiction,
+                    None => return ExtractOutcome::Unsupported,
                 }
             }
             Expr::Not(inner) => match inner.as_ref() {
                 Expr::Var(name) => {
-                    let kind = *vars.get(name)?;
+                    let Some(&kind) = vars.get(name) else {
+                        return ExtractOutcome::Unsupported;
+                    };
                     if kind != Kind::Bool {
-                        return None;
+                        return ExtractOutcome::Unsupported;
                     }
                     let dom = domains
                         .entry(name.clone())
                         .or_insert_with(|| Domain::unrestricted(kind));
-                    if !dom.constrain(CmpOp::Eq, &Scalar::Bool(false))? {
-                        return None;
+                    match dom.constrain(CmpOp::Eq, &Scalar::Bool(false)) {
+                        Some(true) => {}
+                        Some(false) => return ExtractOutcome::Contradiction,
+                        None => return ExtractOutcome::Unsupported,
                     }
                 }
-                _ => return None,
+                _ => return ExtractOutcome::Unsupported,
             },
             Expr::Cmp(op, l, r) => match (l.as_ref(), r.as_ref()) {
                 (Expr::Var(name), Expr::Lit(lit)) => {
-                    let kind = *vars.get(name)?;
+                    let Some(&kind) = vars.get(name) else {
+                        return ExtractOutcome::Unsupported;
+                    };
                     let dom = domains
                         .entry(name.clone())
                         .or_insert_with(|| Domain::unrestricted(kind));
-                    if !dom.constrain(*op, lit)? {
-                        return None;
+                    match dom.constrain(*op, lit) {
+                        Some(true) => {}
+                        Some(false) => return ExtractOutcome::Contradiction,
+                        None => return ExtractOutcome::Unsupported,
                     }
                 }
                 (Expr::Lit(lit), Expr::Var(name)) => {
-                    let kind = *vars.get(name)?;
+                    let Some(&kind) = vars.get(name) else {
+                        return ExtractOutcome::Unsupported;
+                    };
                     let dom = domains
                         .entry(name.clone())
                         .or_insert_with(|| Domain::unrestricted(kind));
-                    if !dom.constrain(flip_cmp(*op), lit)? {
-                        return None;
+                    match dom.constrain(flip_cmp(*op), lit) {
+                        Some(true) => {}
+                        Some(false) => return ExtractOutcome::Contradiction,
+                        None => return ExtractOutcome::Unsupported,
                     }
                 }
-                _ => return None,
+                _ => return ExtractOutcome::Unsupported,
             },
-            _ => return None,
+            _ => return ExtractOutcome::Unsupported,
         }
     }
     if domains.is_empty() {
-        return None;
+        return ExtractOutcome::Unsupported;
     }
-    Some(domains)
+    ExtractOutcome::Domains(domains)
 }
 
-/// Returns `Some(true)` iff `expr` is proved satisfiable in exact rational/bool/str logic.
-/// Returns `None` to defer to Z3.
+/// Returns `Some(true)` iff `expr` is proved satisfiable, `Some(false)` iff proved
+/// unsatisfiable, or `None` to defer to Z3.
 pub fn prove_satisfiable(expr: &Expr, vars: &BTreeMap<String, Kind>) -> Option<bool> {
-    let domains = extract_conjunctive_domains(expr, vars)?;
-    for d in domains.values() {
-        if !d.is_nonempty()? {
-            return None;
+    match extract_conjunctive_domains(expr, vars) {
+        ExtractOutcome::Contradiction => Some(false),
+        ExtractOutcome::Unsupported => None,
+        ExtractOutcome::Domains(domains) => {
+            for d in domains.values() {
+                if !d.is_nonempty()? {
+                    return Some(false);
+                }
+            }
+            Some(true)
         }
     }
-    Some(true)
 }
 
-/// Returns `Some(true)` iff `muts` concretely falsifies `expr` (`sat(muts and not expr)`).
-/// Returns `None` to defer to Z3.
+/// Returns `Some(true)` iff `muts` concretely falsifies `expr` (`sat(muts and not expr)`),
+/// `Some(false)` iff `muts` still satisfies `expr` (anti-vacuity failure), or `None` to defer to Z3.
 pub fn prove_reject_sat(
     expr: &Expr,
     vars: &BTreeMap<String, Kind>,
@@ -435,26 +792,140 @@ pub fn prove_reject_sat(
     }
     match eval_exact(expr, muts)? {
         ExactVal::Bool(false) => Some(true),
-        _ => None, // defer failures to Z3 for consistent error reporting
+        ExactVal::Bool(true) => Some(false),
+        _ => None,
     }
 }
 
-/// Returns `Some(true)` iff `forall vars. child(vars) => parent(vars)` is mathematically proved
-/// (`unsat(child and not parent)`). Returns `None` to defer to Z3 (including all counterexamples!).
+/// Result of pure-Rust monotonic inclusion check `forall vars. child(vars) => parent(vars)`.
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq, Eq)]
+pub enum MonotonicCheck {
+    /// Mathematically proved: `child => parent` holds for all values.
+    Proved,
+    /// Mathematically disproved with a self-verified concrete counterexample in SMT format.
+    Counterexample(String),
+    /// Unsupported formula shape; caller should defer to Z3.
+    Unknown,
+}
+
+fn format_exact_smt(val: &ExactVal) -> String {
+    match val {
+        ExactVal::Num(r) => r.to_smt_value(),
+        ExactVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        ExactVal::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
+    }
+}
+
+fn exact_to_scalar(val: &ExactVal) -> Option<Scalar> {
+    match val {
+        ExactVal::Num(r) => r.to_scalar(),
+        ExactVal::Bool(b) => Some(Scalar::Bool(*b)),
+        ExactVal::Str(s) => Some(Scalar::Str(s.clone())),
+    }
+}
+
+/// Checks `forall vars. child(vars) => parent(vars)` in exact rational/bool/str logic.
+/// Produces a self-verified concrete counterexample when loosened so `--against` never
+/// requires Z3 for conjunctive contracts.
+pub fn check_monotonic(
+    child: &Expr,
+    parent: &Expr,
+    vars: &BTreeMap<String, Kind>,
+    env: &BTreeMap<String, String>,
+) -> MonotonicCheck {
+    let c_doms = match extract_conjunctive_domains(child, vars) {
+        ExtractOutcome::Domains(d) => d,
+        ExtractOutcome::Contradiction | ExtractOutcome::Unsupported => {
+            return MonotonicCheck::Unknown;
+        }
+    };
+    let p_doms = match extract_conjunctive_domains(parent, vars) {
+        ExtractOutcome::Domains(d) => d,
+        ExtractOutcome::Contradiction | ExtractOutcome::Unsupported => {
+            return MonotonicCheck::Unknown;
+        }
+    };
+    let mut failing_var: Option<(String, ExactVal)> = None;
+    for (v, pd) in &p_doms {
+        let Some(&kind) = vars.get(v) else {
+            return MonotonicCheck::Unknown;
+        };
+        let fallback_dom = Domain::unrestricted(kind);
+        let cd = c_doms.get(v).unwrap_or(&fallback_dom);
+        match cd.is_subset_of(pd) {
+            Some(true) => {}
+            Some(false) => {
+                if let Some(w) = cd.pick_witness_outside(pd) {
+                    failing_var = Some((v.clone(), w));
+                    break;
+                }
+                return MonotonicCheck::Unknown;
+            }
+            None => return MonotonicCheck::Unknown,
+        }
+    }
+    let Some((bad_var, bad_val)) = failing_var else {
+        return MonotonicCheck::Proved;
+    };
+
+    // Build full concrete assignment across all vars and self-verify child(w) == true && parent(w) == false
+    let mut witness_vals: BTreeMap<String, ExactVal> = BTreeMap::new();
+    let mut witness_scalars: BTreeMap<String, Scalar> = BTreeMap::new();
+    for (v, &kind) in vars {
+        let val = if v == &bad_var {
+            bad_val.clone()
+        } else if let Some(cd) = c_doms.get(v) {
+            let Some(s) = cd.pick_sample() else {
+                return MonotonicCheck::Unknown;
+            };
+            s
+        } else {
+            let Some(s) = Domain::unrestricted(kind).pick_sample() else {
+                return MonotonicCheck::Unknown;
+            };
+            s
+        };
+        let Some(sc) = exact_to_scalar(&val) else {
+            return MonotonicCheck::Unknown;
+        };
+        witness_vals.insert(v.clone(), val);
+        witness_scalars.insert(v.clone(), sc);
+    }
+
+    if eval_exact(child, &witness_scalars) != Some(ExactVal::Bool(true))
+        || eval_exact(parent, &witness_scalars) != Some(ExactVal::Bool(false))
+    {
+        return MonotonicCheck::Unknown;
+    }
+
+    let pairs: Vec<String> = vars
+        .keys()
+        .filter_map(|v| {
+            let sym = env.get(v)?;
+            let val = witness_vals.get(v)?;
+            Some(format!("({sym} {})", format_exact_smt(val)))
+        })
+        .collect();
+    MonotonicCheck::Counterexample(format!("sat ({})", pairs.join(" ")))
+}
+
+/// Convenience wrapper for callers that only need the boolean proved result.
 pub fn prove_monotonic_unsat(
     child: &Expr,
     parent: &Expr,
     vars: &BTreeMap<String, Kind>,
 ) -> Option<bool> {
-    let c_doms = extract_conjunctive_domains(child, vars)?;
-    let p_doms = extract_conjunctive_domains(parent, vars)?;
-    for (v, pd) in &p_doms {
-        let cd = c_doms.get(v)?;
-        if !cd.is_subset_of(pd)? {
-            return None; // let Z3 confirm and extract a concrete counterexample
-        }
+    let env: BTreeMap<String, String> = vars
+        .keys()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), format!("v_{i}")))
+        .collect();
+    match check_monotonic(child, parent, vars, &env) {
+        MonotonicCheck::Proved => Some(true),
+        MonotonicCheck::Counterexample(_) => Some(false),
+        MonotonicCheck::Unknown => None,
     }
-    Some(true)
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -571,10 +1042,17 @@ mod tests {
             crate::expr::parse_and_typecheck("r.x <= 3.0", &jsons, &files, &imgs, &unis).unwrap();
         assert_eq!(prove_satisfiable(&c_tight, &cv), Some(true));
         assert_eq!(prove_monotonic_unsat(&c_tight, &p, &pv), Some(true));
-        // Loosening must NOT be fast-proved (defers to Z3 for counterexample)
-        assert_eq!(prove_monotonic_unsat(&c_loose, &p, &pv), None);
-        // Tight reject 2.05 falsifies <= 1.65
+        // Loosening must be disproved with a verified counterexample in pure Rust (zero Z3)
+        assert_eq!(prove_monotonic_unsat(&c_loose, &p, &pv), Some(false));
+        let env = BTreeMap::from([("r.x".to_string(), "v_0".to_string())]);
+        assert_eq!(
+            check_monotonic(&c_loose, &p, &pv, &env),
+            MonotonicCheck::Counterexample("sat ((v_0 3.0))".into())
+        );
+        // Tight reject 2.05 falsifies <= 1.65; non-falsifying reject 1.0 returns Some(false)
         let muts = BTreeMap::from([("r.x".to_string(), Scalar::Num(2.05, "2.05".into()))]);
         assert_eq!(prove_reject_sat(&c_tight, &cv, &muts), Some(true));
+        let bad_muts = BTreeMap::from([("r.x".to_string(), Scalar::Num(1.0, "1.0".into()))]);
+        assert_eq!(prove_reject_sat(&c_tight, &cv, &bad_muts), Some(false));
     }
 }
