@@ -776,7 +776,7 @@ impl Contract {
                         })?;
                     let kind = ExtractorKind::parse(kind_raw.trim()).ok_or_else(|| {
                         format!(
-                            "unknown universe extractor {:?} (expected files, exported_symbols, pattern_matches, rust_state_machines, ts_state_machines, swift_state_machines, sql_status_machines, async_races, or bridge_pairs)",
+                            "unknown universe extractor {:?} (expected files, exported_symbols, pattern_matches, rust_state_machines, ts_state_machines, swift_state_machines, sql_status_machines, async_races, bridge_pairs, css_cascade_clobbers, css_blanket_important, or css_inflated_mobile_icons)",
                             kind_raw.trim()
                         )
                     })?;
@@ -2338,6 +2338,19 @@ impl Contract {
     }
 
     fn universe_allows_empty(&self, uname: &str) -> bool {
+        if self.completes.values().any(|c| c.universe == uname) {
+            return false;
+        }
+        if self.races.values().any(|r| r.universe == uname) {
+            return false;
+        }
+        if self
+            .universes
+            .get(uname)
+            .is_some_and(|u| u.kind.is_defect_extractor())
+        {
+            return true;
+        }
         let mut has_zero_singularity = false;
         for sspec in self.singularities.values() {
             if sspec.universe == uname {
@@ -2348,16 +2361,7 @@ impl Contract {
                 }
             }
         }
-        if !has_zero_singularity {
-            return false;
-        }
-        if self.completes.values().any(|c| c.universe == uname) {
-            return false;
-        }
-        if self.races.values().any(|r| r.universe == uname) {
-            return false;
-        }
-        true
+        has_zero_singularity
     }
 
     fn evaluate_traces(

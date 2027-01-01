@@ -25,6 +25,9 @@ pub enum ExtractorKind {
     SqlStatusMachines,
     AsyncRaces,
     BridgePairs,
+    CssCascadeClobbers,
+    CssBlanketImportant,
+    CssInflatedMobileIcons,
 }
 
 impl ExtractorKind {
@@ -39,6 +42,9 @@ impl ExtractorKind {
             "sql_status_machines" => Some(Self::SqlStatusMachines),
             "async_races" => Some(Self::AsyncRaces),
             "bridge_pairs" => Some(Self::BridgePairs),
+            "css_cascade_clobbers" => Some(Self::CssCascadeClobbers),
+            "css_blanket_important" => Some(Self::CssBlanketImportant),
+            "css_inflated_mobile_icons" => Some(Self::CssInflatedMobileIcons),
             _ => None,
         }
     }
@@ -54,7 +60,17 @@ impl ExtractorKind {
             Self::SqlStatusMachines => "sql_status_machines",
             Self::AsyncRaces => "async_races",
             Self::BridgePairs => "bridge_pairs",
+            Self::CssCascadeClobbers => "css_cascade_clobbers",
+            Self::CssBlanketImportant => "css_blanket_important",
+            Self::CssInflatedMobileIcons => "css_inflated_mobile_icons",
         }
+    }
+
+    pub fn is_defect_extractor(self) -> bool {
+        matches!(
+            self,
+            Self::CssCascadeClobbers | Self::CssBlanketImportant | Self::CssInflatedMobileIcons
+        )
     }
 }
 
@@ -69,6 +85,12 @@ impl EntityKey {
     pub fn canonical_id(&self) -> String {
         if self.symbol == self.rel_path {
             self.rel_path.clone()
+        } else if self
+            .symbol
+            .strip_prefix(&self.rel_path)
+            .is_some_and(|rest| rest.starts_with(":L"))
+        {
+            self.symbol.clone()
         } else {
             format!("{}::{}", self.rel_path, self.symbol)
         }
@@ -240,6 +262,30 @@ pub fn extract_universe_with_options(
         extract_async_races_universe(name, files, source_bytes, root, &mut entities)?;
     } else if kind == ExtractorKind::BridgePairs {
         extract_bridge_pairs_universe(name, files, source_bytes, root, &mut entities)?;
+    } else if kind == ExtractorKind::CssCascadeClobbers {
+        crate::css_ui::extract_css_cascade_clobbers_universe(
+            name,
+            files,
+            source_bytes,
+            root,
+            &mut entities,
+        )?;
+    } else if kind == ExtractorKind::CssBlanketImportant {
+        crate::css_ui::extract_css_blanket_important_universe(
+            name,
+            files,
+            source_bytes,
+            root,
+            &mut entities,
+        )?;
+    } else if kind == ExtractorKind::CssInflatedMobileIcons {
+        crate::css_ui::extract_css_inflated_mobile_icons_universe(
+            name,
+            files,
+            source_bytes,
+            root,
+            &mut entities,
+        )?;
     } else {
         for path in files {
             let rel = normalize_rel_path(path, root);
@@ -251,7 +297,11 @@ pub fn extract_universe_with_options(
             })?;
 
             match kind {
-                ExtractorKind::AsyncRaces | ExtractorKind::BridgePairs => unreachable!(),
+                ExtractorKind::AsyncRaces
+                | ExtractorKind::BridgePairs
+                | ExtractorKind::CssCascadeClobbers
+                | ExtractorKind::CssBlanketImportant
+                | ExtractorKind::CssInflatedMobileIcons => unreachable!(),
                 ExtractorKind::Files => {
                     let metrics = compute_file_metrics(path, text);
                     entities.insert(
