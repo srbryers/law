@@ -21,6 +21,7 @@
 | Async race conditions, short JS fallback timers, unfenced callbacks, and broken JS ↔ Native bridges | `extract async_races` and `extract bridge_pairs` discover timers, unfenced async writers, uncancelled React effects, and cross-boundary bridges; `race` blocks enforce timing bounds, teardown hooks, monotonic fences, exact-rational SMT `--against` monotonicity, and automatic synthetic-violation `race_self_test` |
 | Architectural sprawl & LLM monolith stuffing | Generic extractors (`files`, `exported_symbols`, `pattern_matches`) feed `singularity` ceilings (`max_count`, `max_lines`, `max_exports`) with SMT monotonicity, downward `law ratchet`, and structured offending-entity diagnostics |
 | Runtime UI geometry, clipping, or latency regressions | `trace` rules evaluate `max`, `min`, `count`, and `p95` assertions against `--trace <file.json>` (fail-closed on missing fields or violated bounds; reports `skipped (no --trace)` when omitted unless `--strict-trace` is passed) |
+| CSS cascade clobbers, blanket `!important` overrides, and inflated mobile icon boxes | `extract css_cascade_clobbers`, `extract css_blanket_important`, and `extract css_inflated_mobile_icons` parse CSS + TSX/JSX/HTML in pure Rust with comment/string safety and exact CSS specificity to catch modifier-clobbered rules, shared-primitive `!important` overrides (`[role="dialog"]`, `[role="menu"]`, `[data-kit=`, `[data-kit-face]`, `[data-overlay-`), and visible `>= 40px` mobile icon boxes while ignoring `prefers-reduced-motion`, `.sr-only`/`.visually-hidden`, and `::before`/`::after` hit targets |
 
 ## Grammar
 
@@ -42,7 +43,7 @@ reject  <name>: <field_or_probe> = <literal> [, <field2> = <literal2> ...]
 
 oracle  <name> = "<path>" [fresh_after <dep>[, ...]] [min_families <N>] [max_spotted <M>]
 
-universe <name> = extract (files|exported_symbols|pattern_matches|rust_state_machines|ts_state_machines|swift_state_machines|sql_status_machines|async_races|bridge_pairs) from <sources> [| <sources2> ...] [matching "<regex>"]
+universe <name> = extract (files|exported_symbols|pattern_matches|rust_state_machines|ts_state_machines|swift_state_machines|sql_status_machines|async_races|bridge_pairs|css_cascade_clobbers|css_blanket_important|css_inflated_mobile_icons) from <sources> [| <sources2> ...] [matching "<regex>"]
 
 singularity <name> on <universe>
     max_count <N>

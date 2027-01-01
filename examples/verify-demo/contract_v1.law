@@ -1,0 +1,17 @@
+law VerifyDemoV1
+abi contract
+
+sources app_src = "src/**/*.ts"
+json metrics    = "@artifacts/metrics.json" fresh_after app_src
+
+# Comment- and string-safe AST bans (comments mentioning eval() are allowed; real calls fail closed)
+forbid call no_eval = "eval" in app_src
+
+# Numeric ratchets + mandatory anti-vacuity mutation controls
+ratchet tests_passed = metrics.tests_passed >= 40
+ratchet p95_ms       = metrics.p95_ms <= 20.0
+measure zero_errors  = metrics.errors == 0
+
+reject tests_passed: metrics.tests_passed = 0
+reject p95_ms:       metrics.p95_ms = 500.0
+reject zero_errors:  metrics.errors = 1

@@ -1,0 +1,17 @@
+law VerifyDemoV2Weakened
+abi contract
+
+sources app_src = "src/**/*.ts"
+json metrics    = "@artifacts/metrics.json" fresh_after app_src
+
+forbid call no_eval = "eval" in app_src
+
+# Deliberate weakening: lowers tests_passed from >= 40 to >= 10.
+# Law's exact-rational interval prover must reject this under --against contract_v1.law.
+ratchet tests_passed = metrics.tests_passed >= 10
+ratchet p95_ms       = metrics.p95_ms <= 20.0
+measure zero_errors  = metrics.errors == 0
+
+reject tests_passed: metrics.tests_passed = 0
+reject p95_ms:       metrics.p95_ms = 500.0
+reject zero_errors:  metrics.errors = 1

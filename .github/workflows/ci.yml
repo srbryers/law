@@ -27,6 +27,8 @@ jobs:
         run: cargo build --release --manifest-path rust/Cargo.toml
       - name: Self-verify LawSelf contract
         run: ./rust/target/release/law specs/law_self.law --root .
+      - name: Run 30-second verifiable demo
+        run: LAW_BIN=./rust/target/release/law ./examples/verify-demo/run_demo.sh
       - name: Smoke test init, brief & ratchet
         run: |
           TMPDIR_TEST=$(mktemp -d)

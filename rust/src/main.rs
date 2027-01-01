@@ -2,6 +2,7 @@ mod arm64;
 mod calls;
 mod complete;
 mod contract;
+mod css_ui;
 mod expr;
 mod fast_smt;
 mod fp;
